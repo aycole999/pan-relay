@@ -349,15 +349,19 @@ class AliyunPanClient(BasePanClient):
             raise ValueError(f"阿里云盘 refresh_token 无效或已过期: {err_msg}")
 
         self.access_token = data["access_token"]
-        self.drive_id = (
-            data.get("default_drive_id")
-            or data.get("resource_drive_id")
-            or data.get("backup_drive_id")
-            or ""
-        )
+        self.session.headers["Authorization"] = f"Bearer {self.access_token}"
+        # 登录令牌通常只有默认盘，资源库 ID 需要从用户信息接口获取。
+        # 不回退到默认盘，避免将文件存入不能创建分享的备份盘。
+        self.drive_id = data.get("resource_drive_id") or ""
         if not self.drive_id:
-            logger.error("阿里云盘未返回有效 drive_id: %s", data)
-            raise ValueError("阿里云盘未返回有效 drive_id")
+            try:
+                user_info = self._request("POST", "https://user.aliyundrive.com/v2/user/get", {})
+            except Exception as exc:
+                raise ValueError(f"阿里云盘获取资源库信息失败: {exc}") from exc
+            self.drive_id = (user_info or {}).get("resource_drive_id") or ""
+        if not self.drive_id:
+            raise ValueError("阿里云盘未返回可用资源库，请先启用资源库；不会转存到备份盘")
+        logger.info("阿里云盘已选择资源库: drive_id=%s", self.drive_id)
 
         expires_in = int(data.get("expires_in", 7200))
         _ALIYUN_ACCESS_TOKEN_CACHE[self.refresh_token] = {

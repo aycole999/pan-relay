@@ -108,8 +108,9 @@ class TestP0StabilityAndDiagnostics(unittest.TestCase):
         self.assertIsNone(file_id)
         self.assertIsNone(share_url)
 
+    @patch.object(AliyunPanClient, "_request", return_value={"resource_drive_id": "resource_drive_999"})
     @patch("requests.post")
-    def test_aliyun_token_caching(self, mock_post):
+    def test_aliyun_token_caching(self, mock_post, mock_user_info):
         """测试阿里云盘 Token 缓存机制"""
         mock_resp = MagicMock()
         mock_resp.json.return_value = {
@@ -127,8 +128,9 @@ class TestP0StabilityAndDiagnostics(unittest.TestCase):
         # 第二次实例化同个 refresh_token，应直接命中缓存
         client2 = AliyunPanClient("ali_refresh_token_abc")
         self.assertEqual(client2.access_token, "ali_access_token_123")
-        self.assertEqual(client2.drive_id, "drive_999")
+        self.assertEqual(client2.drive_id, "resource_drive_999")
         self.assertEqual(mock_post.call_count, 1)
+        mock_user_info.assert_called_once()
 
     def test_baidu_errno_map_completeness(self):
         """测试百度网盘错误码字典与诊断函数"""
