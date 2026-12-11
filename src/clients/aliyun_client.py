@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,11 +14,26 @@ logger = logging.getLogger(__name__)
 # 全局缓存，避免频繁刷新 Token 触发风控
 # 结构: {refresh_token: {"access_token": str, "drive_id": str, "expires_at": float}}
 _ALIYUN_ACCESS_TOKEN_CACHE: Dict[str, Dict[str, Any]] = {}
+_ALIYUN_LOCK_GUARD = threading.Lock()
+_ALIYUN_TOKEN_LOCKS: Dict[str, threading.Lock] = {}
+_ALIYUN_ACCOUNT_LATEST_RT: Dict[int, str] = {}
+
+
+def _get_aliyun_token_lock(lock_key: str) -> threading.Lock:
+    with _ALIYUN_LOCK_GUARD:
+        lock = _ALIYUN_TOKEN_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.Lock()
+            _ALIYUN_TOKEN_LOCKS[lock_key] = lock
+        return lock
 
 
 class AliyunPanClient(BasePanClient):
-    def __init__(self, refresh_token: str) -> None:
+    def __init__(self, refresh_token: str, account_id: Optional[int] = None) -> None:
+        self.account_id = int(account_id) if account_id is not None else None
         self.refresh_token = refresh_token.strip()
+        if self.account_id is not None and self.account_id in _ALIYUN_ACCOUNT_LATEST_RT:
+            self.refresh_token = _ALIYUN_ACCOUNT_LATEST_RT[self.account_id]
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -325,6 +341,9 @@ class AliyunPanClient(BasePanClient):
     def _refresh_access_token(self, force: bool = False) -> None:
         global _ALIYUN_ACCESS_TOKEN_CACHE
 
+        if self.account_id is not None and self.account_id in _ALIYUN_ACCOUNT_LATEST_RT:
+            self.refresh_token = _ALIYUN_ACCOUNT_LATEST_RT[self.account_id]
+
         now = time.time()
         cached = _ALIYUN_ACCESS_TOKEN_CACHE.get(self.refresh_token)
         if not force and cached and cached.get("access_token") and now < cached.get("expires_at", 0) - 60:
@@ -333,44 +352,70 @@ class AliyunPanClient(BasePanClient):
             self.session.headers["Authorization"] = f"Bearer {self.access_token}"
             return
 
-        try:
-            data = self._post_anonymous(
-                "https://api.aliyundrive.com/token/refresh",
-                {"refresh_token": self.refresh_token},
-            )
-        except Exception as exc:
-            logger.error("阿里云盘请求 refresh_token 异常: %s", exc)
-            raise ValueError(f"阿里云盘刷新 Token 请求失败: {exc}")
+        lock_key = f"acc:{self.account_id}" if self.account_id is not None else f"rt:{self.refresh_token}"
+        with _get_aliyun_token_lock(lock_key):
+            if self.account_id is not None and self.account_id in _ALIYUN_ACCOUNT_LATEST_RT:
+                self.refresh_token = _ALIYUN_ACCOUNT_LATEST_RT[self.account_id]
+            now = time.time()
+            cached = _ALIYUN_ACCESS_TOKEN_CACHE.get(self.refresh_token)
+            if not force and cached and cached.get("access_token") and now < cached.get("expires_at", 0) - 60:
+                self.access_token = cached["access_token"]
+                self.drive_id = cached.get("drive_id", "")
+                self.session.headers["Authorization"] = f"Bearer {self.access_token}"
+                return
 
-        if not data or not data.get("access_token"):
-            err_code = (data or {}).get("code") or "未知原因"
-            err_msg = (data or {}).get("message") or "refresh_token 无效或已过期"
-            logger.error("阿里云盘认证失败: %s (%s)", err_msg, err_code)
-            raise ValueError(f"阿里云盘 refresh_token 无效或已过期: {err_msg}")
-
-        self.access_token = data["access_token"]
-        self.session.headers["Authorization"] = f"Bearer {self.access_token}"
-        # 登录令牌通常只有默认盘，资源库 ID 需要从用户信息接口获取。
-        # 不回退到默认盘，避免将文件存入不能创建分享的备份盘。
-        self.drive_id = data.get("resource_drive_id") or ""
-        if not self.drive_id:
             try:
-                user_info = self._request("POST", "https://user.aliyundrive.com/v2/user/get", {})
+                data = self._post_anonymous(
+                    "https://api.aliyundrive.com/token/refresh",
+                    {"refresh_token": self.refresh_token},
+                )
             except Exception as exc:
-                raise ValueError(f"阿里云盘获取资源库信息失败: {exc}") from exc
-            self.drive_id = (user_info or {}).get("resource_drive_id") or ""
-        if not self.drive_id:
-            raise ValueError("阿里云盘未返回可用资源库，请先启用资源库；不会转存到备份盘")
-        logger.info("阿里云盘已选择资源库: drive_id=%s", self.drive_id)
+                logger.error("阿里云盘请求 refresh_token 异常: %s", exc)
+                raise ValueError(f"阿里云盘刷新 Token 请求失败: {exc}")
 
-        expires_in = int(data.get("expires_in", 7200))
-        _ALIYUN_ACCESS_TOKEN_CACHE[self.refresh_token] = {
-            "access_token": self.access_token,
-            "drive_id": self.drive_id,
-            "expires_at": now + expires_in,
-        }
+            if not data or not data.get("access_token"):
+                err_code = (data or {}).get("code") or "未知原因"
+                err_msg = (data or {}).get("message") or "refresh_token 无效或已过期"
+                logger.error("阿里云盘认证失败: %s (%s)", err_msg, err_code)
+                raise ValueError(f"阿里云盘 refresh_token 无效或已过期: {err_msg}")
 
-        self.session.headers["Authorization"] = f"Bearer {self.access_token}"
+            old_rt = self.refresh_token
+            new_rt = str(data.get("refresh_token") or "").strip()
+            if new_rt and new_rt != old_rt:
+                self.refresh_token = new_rt
+                if self.account_id is not None:
+                    _ALIYUN_ACCOUNT_LATEST_RT[self.account_id] = new_rt
+                    try:
+                        from src.db.accounts import update_account_credential
+                        update_account_credential(self.account_id, new_rt)
+                        logger.info("阿里云盘已持久化轮换后的 refresh_token (account_id=%s)", self.account_id)
+                    except Exception as db_exc:
+                        logger.warning("阿里云盘持久化 refresh_token 失败 (account_id=%s): %s", self.account_id, db_exc)
+
+            self.access_token = data["access_token"]
+            self.session.headers["Authorization"] = f"Bearer {self.access_token}"
+            # 登录令牌通常只有默认盘，资源库 ID 需要从用户信息接口获取。
+            # 不回退到默认盘，避免将文件存入不能创建分享的备份盘。
+            self.drive_id = data.get("resource_drive_id") or ""
+            if not self.drive_id:
+                try:
+                    user_info = self._request("POST", "https://user.aliyundrive.com/v2/user/get", {})
+                except Exception as exc:
+                    raise ValueError(f"阿里云盘获取资源库信息失败: {exc}") from exc
+                self.drive_id = (user_info or {}).get("resource_drive_id") or ""
+            if not self.drive_id:
+                raise ValueError("阿里云盘未返回可用资源库，请先启用资源库；不会转存到备份盘")
+            logger.info("阿里云盘已选择资源库: drive_id=%s", self.drive_id)
+
+            expires_in = int(data.get("expires_in", 7200))
+            _ALIYUN_ACCESS_TOKEN_CACHE.pop(old_rt, None)
+            _ALIYUN_ACCESS_TOKEN_CACHE[self.refresh_token] = {
+                "access_token": self.access_token,
+                "drive_id": self.drive_id,
+                "expires_at": now + expires_in,
+            }
+
+            self.session.headers["Authorization"] = f"Bearer {self.access_token}"
 
     def _request(
         self,

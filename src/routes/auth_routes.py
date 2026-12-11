@@ -155,18 +155,19 @@ def api_change_password():
         return jsonify({'success': False, 'message': message}), 400
 
     current_user = new_username or get_admin_username()
+    from src.services.log_service import get_current_client_ip
     insert_system_log(
         log_type="admin",
         action="修改管理员密码成功",
         query_text=f"管理员: {current_user}",
         status_code=200,
-        client_ip=request.remote_addr,
+        client_ip=get_current_client_ip(),
     )
 
-    # 密码修改成功后无缝签发新 Token 刷新 Cookie
+    # 密码修改成功后无缝签发新 Token 刷新 Cookie（与登录接口保持一致的安全属性）
     new_token = create_jwt_token(username=current_user)
     resp = jsonify({'success': True, 'message': '密码修改成功'})
-    resp.set_cookie('token', new_token, httponly=True)
+    resp.set_cookie('token', new_token, httponly=True, samesite='Lax', secure=request.is_secure)
     return resp
 
 

@@ -7,26 +7,50 @@ services:
     container_name: pan-relay
     restart: unless-stopped
     ports:
-      - "5004:5004"
+      - "${WEB_BIND:-127.0.0.1}:${PORT:-5004}:5004"
     volumes:
-      # 持久化挂载 SQLite 数据库目录（确保容器重启/升级时数据不丢失）
+      # 生产模式仅持久化数据与日志目录，不 bind-mount 宿主机源码避免升级混杂
       - ./data:/app/data
       - ./logs:/app/logs
-      - ./themes:/app/themes
-      - ./templates:/app/templates
-      - ./static:/app/static
-      - ./src:/app/src
-      - ./app.py:/app/app.py
     env_file:
       - path: .env
         required: false
     environment:
       - PORT=5004
       - TZ=Asia/Shanghai
+      # 强制覆盖容器内数据库路径，防止宿主机 .env 里的绝对路径在容器内失效
+      - SQLITE_DB_PATH=${DOCKER_SQLITE_DB_PATH:-/app/data/pan-relay.db}
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5004/"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5004/api/v1/status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  pan-relay-mcp:
+    image: pan-relay:latest
+    container_name: pan-relay-mcp
+    restart: unless-stopped
+    depends_on:
+      pan-relay:
+        condition: service_healthy
+    ports:
+      - "${MCP_BIND:-127.0.0.1}:${MCP_PORT:-5005}:5005"
+    environment:
+      - TZ=Asia/Shanghai
+      - PAN_RELAY_URL=http://pan-relay:5004
+      - PAN_RELAY_MCP_TRANSPORT=streamable-http
+      - PAN_RELAY_MCP_HOST=0.0.0.0
+      - PAN_RELAY_MCP_PORT=5005
+      - PAN_RELAY_MCP_PATH=/mcp
+      # 公网域名反代时设置（逗号分隔），如: pan.example.com,pan.example.com:*
+      - PAN_RELAY_MCP_ALLOWED_HOSTS=${PAN_RELAY_MCP_ALLOWED_HOSTS:-}
+      - PAN_RELAY_MCP_ALLOWED_ORIGINS=${PAN_RELAY_MCP_ALLOWED_ORIGINS:-}
+    command: ["python", "/app/panrelay_mcp.py", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "5005", "--path", "/mcp"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 5005), 3); s.close()"]
       interval: 30s
       timeout: 5s
       retries: 3

@@ -7,3 +7,5 @@ PySocks==1.7.1
 python-dotenv==1.0.1
 requests==2.32.3
 pycryptodome==3.23.0
+gunicorn>=23.0.0
+

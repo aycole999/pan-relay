@@ -17,6 +17,7 @@ import os
 from typing import Any, Dict, Optional
 
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
 from panrelay_client import DEFAULT_BASE_URL, PanRelayAPIError, PanRelayClient, resolve_connection
@@ -311,6 +312,37 @@ def build_mcp_server(
     return mcp
 
 
+def build_transport_security(
+    *,
+    host: str,
+    allowed_hosts_raw: str = "",
+    allowed_origins_raw: str = "",
+) -> Optional[TransportSecuritySettings]:
+    """为反向代理或公网域名场景构建 MCP DNS Rebinding 白名单配置。"""
+    extra_hosts = [h.strip() for h in str(allowed_hosts_raw or "").split(",") if h.strip()]
+    extra_origins = [o.strip() for o in str(allowed_origins_raw or "").split(",") if o.strip()]
+    if not extra_hosts and not extra_origins:
+        return None
+    base_hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    if host and host not in ("0.0.0.0", "127.0.0.1", "localhost", "::"):
+        base_hosts.append(f"{host}:*")
+        base_hosts.append(host)
+    merged_hosts: list[str] = []
+    for item in base_hosts + extra_hosts:
+        if item not in merged_hosts:
+            merged_hosts.append(item)
+    base_origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+    merged_origins: list[str] = []
+    for item in base_origins + extra_origins:
+        if item not in merged_origins:
+            merged_origins.append(item)
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=merged_hosts,
+        allowed_origins=merged_origins,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Pan-Relay MCP Server (stdio / streamable-http)")
     parser.add_argument(
@@ -346,6 +378,16 @@ def main() -> int:
         help="streamable-http 挂载路径（默认 /mcp）",
     )
     parser.add_argument(
+        "--allowed-hosts",
+        default=os.environ.get("PAN_RELAY_MCP_ALLOWED_HOSTS", ""),
+        help="反向代理/公网域名 Host 白名单，逗号分隔（如 pan.example.com,pan.example.com:*）",
+    )
+    parser.add_argument(
+        "--allowed-origins",
+        default=os.environ.get("PAN_RELAY_MCP_ALLOWED_ORIGINS", ""),
+        help="允许的 Origin 白名单，逗号分隔（如 https://pan.example.com）",
+    )
+    parser.add_argument(
         "--allow-default-token",
         action="store_true",
         help="仅调试用：允许 streamable-http 模式在未传请求头时回退使用本机默认令牌",
@@ -360,6 +402,11 @@ def main() -> int:
     )
 
     if is_http:
+        transport_security = build_transport_security(
+            host=args.host,
+            allowed_hosts_raw=args.allowed_hosts,
+            allowed_origins_raw=args.allowed_origins,
+        )
         server.run(
             transport="streamable-http",
             host=args.host,
@@ -367,6 +414,7 @@ def main() -> int:
             streamable_http_path=args.path,
             stateless_http=True,
             json_response=True,
+            transport_security=transport_security,
         )
     else:
         server.run(transport="stdio")

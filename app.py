@@ -53,7 +53,8 @@ from src.utils.netdisk_utils import get_netdisk_drive_type
 import jinja2
 
 app = Flask(__name__)
-app.config['TEMPLATES_AUTO_RELOAD'] = True
+# 仅在显式开启开发模式时自动重载模板，生产环境关闭以减少磁盘 stat 开销
+app.config['TEMPLATES_AUTO_RELOAD'] = os.getenv("FLASK_TEMPLATES_AUTO_RELOAD", "").strip().lower() in {"1", "true", "yes"}
 
 # 配置多主题模板加载器支持
 themes_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "themes")

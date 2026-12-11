@@ -354,12 +354,12 @@ async function handleAccountFormSubmit(e) {
     const account_name = document.getElementById('modalAccountName').value.trim();
     let credential = document.getElementById('modalCredential').value.trim();
 
-    // 容错处理：若迅雷网盘用户只输入了纯 refresh_token 字符串，自动包装为规范 JSON
+    // 容错处理：若迅雷网盘用户只输入了纯 refresh_token 字符串，按 Android 客户端签名体系自动包装为规范 JSON
     if (cloud_name === '迅雷网盘' && credential && !credential.startsWith('{')) {
         try {
             credential = JSON.stringify({
                 refresh_token: credential,
-                client_id: 'YBJdb1UyFQJwh_nS',
+                client_id: 'Xp6vsxz_7IYVw2BB',
                 user_id: '',
                 device_id: ''
             });

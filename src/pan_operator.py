@@ -363,6 +363,8 @@ def create_share(share_data):
                         new_file_id, file_name, new_share_url = f_id, f_name, s_url
                         used_account = account
                         pool_mgr.report_success(account.get("id"))
+                        # 转存成功后异步向网盘刷新一次真实已用/剩余空间，避免后台长期显示旧缓存
+                        pool_mgr.refresh_account_space(account.get("id"), client=client, async_mode=True)
                         break
                     pool_mgr.report_failure(account.get("id"), "转存未返回有效分享链接", is_fatal=False)
                 except Exception as store_err:
@@ -456,6 +458,7 @@ def del_share(share_data):
         from src.services.account_pool_manager import AccountPoolManager
         pool_mgr = AccountPoolManager.get_instance()
         account_id = share_data.get("account_id")
+        resolved_account_id = account_id
         client = None
 
         if account_id:
@@ -465,6 +468,7 @@ def del_share(share_data):
         if not client and netdisk_type:
             candidates = pool_mgr.get_candidate_accounts(netdisk_type)
             if candidates:
+                resolved_account_id = candidates[0].get("id")
                 client = pool_mgr.create_client_for_account(candidates[0])
 
         if not client:
@@ -496,6 +500,8 @@ def del_share(share_data):
                 ]
                 for k in keys_to_del:
                     _TRANSFERRED_URL_CACHE.pop(k, None)
+            if file_id and resolved_account_id:
+                pool_mgr.refresh_account_space(resolved_account_id, client=client, async_mode=True)
             logger.info(f"成功清理 {netdisk_type} 资源及其数据库记录 (URL={share_url}, file_id={file_id})")
             return True
         

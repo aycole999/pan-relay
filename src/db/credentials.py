@@ -2,6 +2,7 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.db.connection import Error, get_db_connection
+from src.utils.crypto_utils import decrypt_credential, encrypt_credential
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +31,7 @@ def get_all_cookies() -> List[Dict[str, Any]]:
                 "id": row["id"],
                 "cloud_name": row["cloud_name"],
                 "account_name": row["account_name"],
-                "cookie": row["credential"],
+                "cookie": decrypt_credential(row["credential"]),
                 "is_active": row["is_active"],
                 "is_valid": row["is_valid"],
                 "created_at": str(row["created_at"]),
@@ -66,7 +67,7 @@ def get_cookie_by_cloud_name(cloud_name: str) -> Optional[str]:
         )
         res = cursor.fetchone()
         if res and res.get("credential"):
-            return res["credential"]
+            return decrypt_credential(res["credential"])
 
         cursor.execute(
             """
@@ -78,7 +79,7 @@ def get_cookie_by_cloud_name(cloud_name: str) -> Optional[str]:
             (cloud_name,),
         )
         res = cursor.fetchone()
-        return res["credential"] if res and res.get("credential") else None
+        return decrypt_credential(res["credential"]) if res and res.get("credential") else None
     except Error as err:
         logger.error(f"根据云盘名称查询凭证时出错: {err}")
         return None
@@ -96,6 +97,7 @@ def save_cookie(cloud_name: str, cookie: str) -> Tuple[bool, str]:
 
     existing_cookie = get_cookie_by_cloud_name(cloud_name)
     
+    encrypted_cookie = encrypt_credential(cookie)
     try:
         cursor = conn.cursor()
         if existing_cookie is not None:
@@ -109,11 +111,11 @@ def save_cookie(cloud_name: str, cookie: str) -> Tuple[bool, str]:
                     LIMIT 1
                 )
             """
-            params = (cookie, cloud_name)
+            params = (encrypted_cookie, cloud_name)
             action = "更新"
         else:
             query = "INSERT INTO cloud_accounts (cloud_name, account_name, credential, is_active, is_valid) VALUES (?, ?, ?, 1, 1)"
-            params = (cloud_name, f"{cloud_name}-主号", cookie)
+            params = (cloud_name, f"{cloud_name}-主号", encrypted_cookie)
             action = "添加"
         
         cursor.execute(query, params)

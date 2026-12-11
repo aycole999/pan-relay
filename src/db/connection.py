@@ -145,6 +145,11 @@ def init_sqlite_db():
 
             _db_initialized = True
             _initialized_db_key = _get_db_file_key(db_path)
+            try:
+                from src.db.system_configs import clear_config_cache
+                clear_config_cache()
+            except Exception:
+                pass
         except Exception as e:
             logger.error(f"初始化 SQLite 数据库失败: {e}")
             raise
@@ -197,8 +202,8 @@ def get_db_connection() -> Optional[SQLiteConnectionWrapper]:
                     _initialized_db_key = current_key
 
     try:
+        # WAL 模式已在 init_sqlite_db() 中持久化设置，高频建连仅设 synchronous 避免重复写锁争用
         raw_conn = sqlite3.connect(SQLITE_DB_PATH, timeout=30.0)
-        raw_conn.execute("PRAGMA journal_mode=WAL;")
         raw_conn.execute("PRAGMA synchronous=NORMAL;")
         return SQLiteConnectionWrapper(raw_conn)
     except sqlite3.Error as err:

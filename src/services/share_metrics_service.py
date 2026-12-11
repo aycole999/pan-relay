@@ -117,6 +117,8 @@ def sync_share_metrics(
                 client = pool_mgr.create_client_for_account(acc)
                 if not client or not hasattr(client, "list_share_metrics"):
                     continue
+                # 同步分享转化时顺手对齐该账号最新真实空间配额
+                pool_mgr.refresh_account_space(aid, client=client, async_mode=False)
                 records = client.list_share_metrics(limit=limit_per_account)
                 fetched_total += len(records)
                 for rec in records:

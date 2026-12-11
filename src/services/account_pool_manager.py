@@ -90,6 +90,8 @@ class AccountPoolManager:
                 cls._instance = super(AccountPoolManager, cls).__new__(cls)
                 cls._instance._rr_indices = {}  # cloud_name -> int (用于同优先级账号轮询)
                 cls._instance._rr_lock = threading.Lock()
+                cls._instance._space_refresh_lock = threading.Lock()
+                cls._instance._space_refresh_inflight = set()
             return cls._instance
 
     @classmethod
@@ -111,13 +113,17 @@ class AccountPoolManager:
         credential = account.get("credential", "")
         extra_data = account.get("extra_data")
 
+        account_id = account.get("id")
         try:
             if cloud_name == "迅雷网盘":
                 cred_dict = _parse_xunlei_credential_dict(credential, extra_data)
                 if not cred_dict.get("refresh_token"):
-                    logger.error(f"迅雷账号(id={account.get('id')})缺少 refresh_token")
+                    logger.error(f"迅雷账号(id={account_id})缺少 refresh_token")
                     return None
-                return client_cls(cred_dict)
+                try:
+                    return client_cls(cred_dict, account_id=account_id)
+                except TypeError:
+                    return client_cls(cred_dict)
             elif cloud_name == "阿里云盘":
                 # 阿里接收 refresh_token 字符串
                 rt = credential.strip()
@@ -128,7 +134,10 @@ class AccountPoolManager:
                             rt = parsed["refresh_token"].strip()
                     except Exception:
                         pass
-                return client_cls(rt)
+                try:
+                    return client_cls(rt, account_id=account_id)
+                except TypeError:
+                    return client_cls(rt)
             else:
                 return client_cls(credential.strip())
         except Exception as exc:
@@ -237,6 +246,75 @@ class AccountPoolManager:
                     total_space=account.get("total_space_bytes", 0),
                     used_space=new_used,
                 )
+
+    def refresh_account_space(
+        self,
+        account_id: Optional[int],
+        client: Optional[Any] = None,
+        async_mode: bool = True,
+    ) -> bool:
+        """
+        从网盘实时拉取最新容量配额并写回数据库（转存/删除/定时同步后调用）。
+        同账号并发刷新自动去重，网络失败静默降级，绝不覆盖为 0 或阻断主流程。
+        """
+        if not account_id:
+            return False
+        aid = int(account_id)
+
+        def _do_refresh() -> bool:
+            try:
+                target_client = client or self.get_client_by_account_id(aid)
+                if not target_client or not hasattr(target_client, "get_user_and_space_info"):
+                    return False
+                live_info = target_client.get_user_and_space_info()
+                if not isinstance(live_info, dict):
+                    return False
+                raw_total = live_info.get("total_space_bytes")
+                raw_used = live_info.get("used_space_bytes")
+                if (
+                    isinstance(raw_total, bool)
+                    or isinstance(raw_used, bool)
+                    or not isinstance(raw_total, (int, float, str))
+                    or not isinstance(raw_used, (int, float, str))
+                ):
+                    return False
+                total = int(raw_total)
+                used = int(raw_used)
+                if total > 0 and used >= 0:
+                    raw_username = live_info.get("username")
+                    username = raw_username if isinstance(raw_username, str) and raw_username else None
+                    raw_vip = live_info.get("vip_status")
+                    vip_status = (
+                        int(raw_vip)
+                        if isinstance(raw_vip, (int, float)) and not isinstance(raw_vip, bool)
+                        else None
+                    )
+                    update_account_space(
+                        aid,
+                        total_space=total,
+                        used_space=used,
+                        username=username,
+                        vip_status=vip_status,
+                    )
+                    return True
+                return False
+            except Exception as exc:
+                logger.warning("刷新网盘账号容量失败 (account_id=%s): %s", aid, exc)
+                return False
+            finally:
+                with self._space_refresh_lock:
+                    self._space_refresh_inflight.discard(aid)
+
+        with self._space_refresh_lock:
+            if aid in self._space_refresh_inflight:
+                return False
+            self._space_refresh_inflight.add(aid)
+
+        if async_mode:
+            t = threading.Thread(target=_do_refresh, name=f"refresh-space-{aid}", daemon=True)
+            t.start()
+            return True
+        return _do_refresh()
 
     def report_failure(self, account_id: Optional[int], error_msg: str, is_fatal: bool = False):
         """

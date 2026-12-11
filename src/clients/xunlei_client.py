@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -45,6 +46,19 @@ _ALGORITHMS = [
 _XUNLEI_ACCESS_TOKEN_CACHE: Dict[str, Dict[str, Any]] = {}
 # 结构: {(device_id, action): {"captcha_token": str, "expires_at": float}}
 _XUNLEI_CAPTCHA_TOKEN_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
+# 按账号/令牌维度的并发刷新锁，避免过期瞬间多线程拿同一旧 refresh_token 互撞作废
+_XUNLEI_LOCK_GUARD = threading.Lock()
+_XUNLEI_TOKEN_LOCKS: Dict[str, threading.Lock] = {}
+_XUNLEI_ACCOUNT_LATEST_RT: Dict[int, str] = {}
+
+
+def _get_xunlei_token_lock(lock_key: str) -> threading.Lock:
+    with _XUNLEI_LOCK_GUARD:
+        lock = _XUNLEI_TOKEN_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.Lock()
+            _XUNLEI_TOKEN_LOCKS[lock_key] = lock
+        return lock
 
 
 def _derive_device_id(refresh_token: str) -> str:
@@ -69,12 +83,15 @@ class XunleiPanClient(BasePanClient):
     package_name = _PACKAGE_NAME
     user_agent = _USER_AGENT
 
-    def __init__(self, credential: Dict[str, str]) -> None:
+    def __init__(self, credential: Dict[str, str], account_id: Optional[int] = None) -> None:
+        self.account_id = int(account_id) if account_id is not None else None
         self.refresh_token = (credential.get("refresh_token") or "").strip()
+        if self.account_id is not None and self.account_id in _XUNLEI_ACCOUNT_LATEST_RT:
+            self.refresh_token = _XUNLEI_ACCOUNT_LATEST_RT[self.account_id]
         self.user_id = str(credential.get("user_id") or "").strip()
         self.client_id = credential.get("client_id") or _CLIENT_ID
         self.client_secret = credential.get("client_secret") or _CLIENT_SECRET
-        self.device_id = credential.get("device_id") or (_derive_device_id(self.refresh_token) if self.refresh_token else "c24ecadc44c643637d127fb847dbe36d")
+        self.device_id = credential.get("device_id") or (_derive_device_id(self.refresh_token) if self.refresh_token else _DEVICE_ID)
         if self.client_id == "YBJdb1UyFQJwh_nS":
             self.client_version = "5.80.5"
             self.package_name = "com.xunlei.macthunder"
@@ -354,9 +371,44 @@ class XunleiPanClient(BasePanClient):
 
         return normalized_parent
 
+    def _persist_rotated_refresh_token(self, new_refresh_token: str) -> None:
+        """按 account_id 精准持久化轮换后的迅雷 refresh_token，避免多账号池互相覆盖。"""
+        clean_rt = str(new_refresh_token or "").strip()
+        if not clean_rt:
+            return
+        if self.account_id is not None:
+            from src.db.accounts import get_account_by_id, update_account_credential
+
+            acc = get_account_by_id(self.account_id)
+            raw = (acc or {}).get("credential") or ""
+            payload: Dict[str, Any] = {}
+            if raw.strip().startswith("{"):
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                except Exception:
+                    payload = {}
+            payload["refresh_token"] = clean_rt
+            if self.client_id and not payload.get("client_id"):
+                payload["client_id"] = self.client_id
+            if self.device_id and not payload.get("device_id"):
+                payload["device_id"] = self.device_id
+            if self.user_id and not payload.get("user_id"):
+                payload["user_id"] = self.user_id
+            update_account_credential(self.account_id, json.dumps(payload, ensure_ascii=False))
+            return
+
+        # 仅在未绑定 account_id 的遗留单号调用路径下回退旧函数
+        from src.db.credentials import update_xunlei_refresh_token
+        update_xunlei_refresh_token(clean_rt)
+
     def _get_access_token(self) -> str:
-        """使用 refresh_token 换取 access_token 并支持自动轮换持久化"""
+        """使用 refresh_token 换取 access_token（含并发互斥锁、double-check 与按账号精准轮换）。"""
         global _XUNLEI_ACCESS_TOKEN_CACHE
+
+        if self.account_id is not None and self.account_id in _XUNLEI_ACCOUNT_LATEST_RT:
+            self.refresh_token = _XUNLEI_ACCOUNT_LATEST_RT[self.account_id]
 
         now = time.time()
         cached = _XUNLEI_ACCESS_TOKEN_CACHE.get(self.refresh_token)
@@ -366,69 +418,82 @@ class XunleiPanClient(BasePanClient):
                 self.user_id = cached["user_id"]
             return self.access_token
 
-        try:
-            payload = {
-                "client_id": self.client_id,
-                "grant_type": "refresh_token",
-                "refresh_token": self.refresh_token,
-            }
-            if self.client_id == _CLIENT_ID and self.client_secret:
-                payload["client_secret"] = self.client_secret
+        lock_key = f"acc:{self.account_id}" if self.account_id is not None else f"rt:{self.refresh_token}"
+        with _get_xunlei_token_lock(lock_key):
+            if self.account_id is not None and self.account_id in _XUNLEI_ACCOUNT_LATEST_RT:
+                self.refresh_token = _XUNLEI_ACCOUNT_LATEST_RT[self.account_id]
+            now = time.time()
+            cached = _XUNLEI_ACCESS_TOKEN_CACHE.get(self.refresh_token)
+            if cached and cached.get("access_token") and now < cached.get("expires_at", 0) - 60:
+                self.access_token = cached["access_token"]
+                if cached.get("user_id"):
+                    self.user_id = cached["user_id"]
+                return self.access_token
 
-            response = requests.post(
-                "https://xluser-ssl.xunlei.com/v1/auth/token",
-                json=payload,
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": self.user_agent,
-                    "x-client-id": self.client_id,
-                    "x-device-id": self.device_id,
-                },
-                timeout=20,
-            )
-            response.raise_for_status()
-            data = response.json()
-        except Exception as exc:
-            logger.error("迅雷网盘获取 access_token 请求异常: %s", exc)
-            return ""
-
-        if not data:
-            logger.error("迅雷网盘获取 access_token 返回空响应")
-            return ""
-
-        token_data = data.get("data") if isinstance(data.get("data"), dict) else data
-        access_token = token_data.get("access_token", "")
-        if not access_token:
-            err_msg = data.get("error_description") or data.get("msg") or data.get("code") or "未知认证错误"
-            logger.error("迅雷网盘 refresh_token 认证失败: %s", err_msg)
-            return ""
-
-        self.access_token = access_token
-        self.user_id = str(token_data.get("user_id") or token_data.get("sub") or self.user_id or "")
-        expires_in = int(token_data.get("expires_in", 7200))
-        new_refresh_token = token_data.get("refresh_token")
-
-        # 缓存 Access Token
-        _XUNLEI_ACCESS_TOKEN_CACHE[self.refresh_token] = {
-            "access_token": self.access_token,
-            "user_id": self.user_id,
-            "expires_at": now + expires_in,
-        }
-
-        # 轮换机制：若返回新的 refresh_token，自动更新数据库凭证
-        if new_refresh_token and new_refresh_token != self.refresh_token:
-            logger.info("迅雷网盘返回新的 refresh_token，正在执行自动轮换持久化...")
             try:
-                from src.db.credentials import update_xunlei_refresh_token
-                update_xunlei_refresh_token(new_refresh_token)
-                _XUNLEI_ACCESS_TOKEN_CACHE[new_refresh_token] = _XUNLEI_ACCESS_TOKEN_CACHE.pop(self.refresh_token)
-                self.refresh_token = new_refresh_token
-                if not self.device_id:
-                    self.device_id = _derive_device_id(self.refresh_token)
-            except Exception as exc:
-                logger.warning("迅雷网盘持久化新 refresh_token 异常: %s", exc)
+                payload = {
+                    "client_id": self.client_id,
+                    "grant_type": "refresh_token",
+                    "refresh_token": self.refresh_token,
+                }
+                if self.client_id == _CLIENT_ID and self.client_secret:
+                    payload["client_secret"] = self.client_secret
 
-        return self.access_token
+                response = requests.post(
+                    "https://xluser-ssl.xunlei.com/v1/auth/token",
+                    json=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": self.user_agent,
+                        "x-client-id": self.client_id,
+                        "x-device-id": self.device_id,
+                    },
+                    timeout=20,
+                )
+                response.raise_for_status()
+                data = response.json()
+            except Exception as exc:
+                logger.error("迅雷网盘获取 access_token 请求异常: %s", exc)
+                return ""
+
+            if not data:
+                logger.error("迅雷网盘获取 access_token 返回空响应")
+                return ""
+
+            token_data = data.get("data") if isinstance(data.get("data"), dict) else data
+            access_token = token_data.get("access_token", "")
+            if not access_token:
+                err_msg = data.get("error_description") or data.get("msg") or data.get("code") or "未知认证错误"
+                logger.error("迅雷网盘 refresh_token 认证失败: %s", err_msg)
+                return ""
+
+            self.access_token = access_token
+            self.user_id = str(token_data.get("user_id") or token_data.get("sub") or self.user_id or "")
+            expires_in = int(token_data.get("expires_in", 7200))
+            new_refresh_token = token_data.get("refresh_token")
+
+            # 缓存 Access Token
+            _XUNLEI_ACCESS_TOKEN_CACHE[self.refresh_token] = {
+                "access_token": self.access_token,
+                "user_id": self.user_id,
+                "expires_at": now + expires_in,
+            }
+
+            # 轮换机制：若返回新的 refresh_token，按账号精准持久化
+            if new_refresh_token and new_refresh_token != self.refresh_token:
+                logger.info("迅雷网盘返回新的 refresh_token，正在执行自动轮换持久化 (account_id=%s)...", self.account_id)
+                try:
+                    self._persist_rotated_refresh_token(new_refresh_token)
+                    _XUNLEI_ACCESS_TOKEN_CACHE[new_refresh_token] = _XUNLEI_ACCESS_TOKEN_CACHE.pop(self.refresh_token)
+                    self.refresh_token = new_refresh_token
+                    if self.account_id is not None:
+                        _XUNLEI_ACCOUNT_LATEST_RT[self.account_id] = new_refresh_token
+                    if not self.device_id:
+                        self.device_id = _derive_device_id(self.refresh_token)
+                except Exception as exc:
+                    logger.warning("迅雷网盘持久化新 refresh_token 异常 (account_id=%s): %s", self.account_id, exc)
+
+            return self.access_token
 
     def _get_captcha_token(self, action: str) -> str:
         """获取验证码令牌 (自动生成时间戳与多轮迭代签名)"""
@@ -472,12 +537,12 @@ class XunleiPanClient(BasePanClient):
         if self.client_id == "YBJdb1UyFQJwh_nS" and meta_fallback:
             meta = meta_fallback
         else:
-            # 无论何种客户端 ID，在无本地合规签名时，均降级切换为成熟稳定的 Android 移动端签名体系
+            # 降级为 Android 移动端签名体系，严格保持 device_id 与主会话请求头一致，避免 device not match
             req_client_id = _CLIENT_ID
-            req_device_id = _DEVICE_ID
+            req_device_id = self.device_id or _DEVICE_ID
             req_user_agent = _USER_AGENT
             ts = str(int(now * 1000))
-            sign = _calc_captcha_sign(_CLIENT_ID, _CLIENT_VERSION, _PACKAGE_NAME, _DEVICE_ID, ts)
+            sign = _calc_captcha_sign(_CLIENT_ID, _CLIENT_VERSION, _PACKAGE_NAME, req_device_id, ts)
             meta = {
                 "client_version": _CLIENT_VERSION,
                 "package_name": _PACKAGE_NAME,

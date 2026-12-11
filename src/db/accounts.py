@@ -3,8 +3,18 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from src.db.connection import Error, get_db_connection
+from src.utils.crypto_utils import decrypt_credential, encrypt_credential, is_encrypted_credential
 
 logger = logging.getLogger(__name__)
+
+
+def _decrypt_account_row(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """对查询返回的账号字典执行透明凭据解密。"""
+    if not row:
+        return row
+    if row.get("credential"):
+        row["credential"] = decrypt_credential(row["credential"])
+    return row
 
 
 def create_account(data: Dict[str, Any]) -> Optional[int]:
@@ -25,7 +35,7 @@ def create_account(data: Dict[str, Any]) -> Optional[int]:
     """
     cloud_name = str(data.get("cloud_name", "")).strip()
     account_name = str(data.get("account_name", "")).strip() or f"{cloud_name}-账号"
-    credential = str(data.get("credential", "")).strip()
+    credential = encrypt_credential(str(data.get("credential", "")).strip())
     extra_data = data.get("extra_data")
     if isinstance(extra_data, dict):
         extra_data = json.dumps(extra_data, ensure_ascii=False)
@@ -105,7 +115,9 @@ def update_account(account_id: int, data: Dict[str, Any]) -> bool:
     for field in allowed_fields:
         if field in data:
             val = data[field]
-            if field == "extra_data" and isinstance(val, dict):
+            if field == "credential":
+                val = encrypt_credential(str(val or "").strip())
+            elif field == "extra_data" and isinstance(val, dict):
                 val = json.dumps(val, ensure_ascii=False)
             elif field in ("is_active", "is_valid"):
                 val = 1 if val else 0
@@ -166,7 +178,7 @@ def get_account_by_id(account_id: int) -> Optional[Dict[str, Any]]:
     try:
         cursor = conn.cursor(as_dict=True)
         cursor.execute("SELECT * FROM cloud_accounts WHERE id = ?", (account_id,))
-        return cursor.fetchone()
+        return _decrypt_account_row(cursor.fetchone())
     except Error as err:
         logger.error(f"按ID查询网盘账号失败: {err}")
         return None
@@ -202,7 +214,7 @@ def get_accounts_by_cloud(
     try:
         cursor = conn.cursor(as_dict=True)
         cursor.execute(sql, tuple(params))
-        return cursor.fetchall()
+        return [_decrypt_account_row(r) for r in cursor.fetchall()]
     except Error as err:
         logger.error(f"查询平台({cloud_name})账号列表失败: {err}")
         return []
@@ -236,7 +248,7 @@ def get_all_accounts(cloud_name: Optional[str] = None) -> List[Dict[str, Any]]:
     try:
         cursor = conn.cursor(as_dict=True)
         cursor.execute(sql, tuple(params))
-        return cursor.fetchall()
+        return [_decrypt_account_row(r) for r in cursor.fetchall()]
     except Error as err:
         logger.error(f"获取所有网盘账号列表失败: {err}")
         return []
@@ -351,6 +363,37 @@ def record_account_keepalive(account_id: int) -> bool:
     except Error as err:
         logger.error(f"记录账号保活时间失败: {err}")
         return False
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def encrypt_plaintext_accounts() -> int:
+    """将历史以明文落库的 cloud_accounts.credential 原地加密升级（幂等安全）。"""
+    conn = get_db_connection()
+    if not conn:
+        return 0
+    cursor = conn.cursor(as_dict=True)
+    upgraded = 0
+    try:
+        cursor.execute("SELECT id, credential FROM cloud_accounts WHERE COALESCE(credential, '') != ''")
+        rows = cursor.fetchall() or []
+        for row in rows:
+            raw = str(row.get("credential") or "")
+            if raw and not is_encrypted_credential(raw):
+                cursor.execute(
+                    "UPDATE cloud_accounts SET credential = ? WHERE id = ?",
+                    (encrypt_credential(raw), row["id"]),
+                )
+                upgraded += 1
+        conn.commit()
+        if upgraded:
+            logger.info("已将 %d 条历史明文网盘凭证原地升级为静态密文", upgraded)
+        return upgraded
+    except Error as err:
+        logger.error("原地加密历史网盘凭证失败: %s", err)
+        conn.rollback()
+        return 0
     finally:
         cursor.close()
         conn.close()
