@@ -5,7 +5,7 @@
 {% block title %}开放 API 配置 - Pan-Relay Console{% endblock %}
 
 {% block content %}
-<div id="apiConfigContainer" class="{{ 'max-w-7xl' if current_tab == 'docs' else 'max-w-4xl' }} mx-auto space-y-6 transition-[max-width] duration-200">
+<div id="apiConfigContainer" class="{{ 'max-w-7xl' if current_tab in ('docs', 'agent') else 'max-w-4xl' }} mx-auto space-y-6 transition-[max-width] duration-200">
     <!-- Page Header (ucmao admin_modern style) -->
     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
@@ -22,7 +22,7 @@
 
     <!-- 分段控制 Tab 导航 -->
     <div class="source-tabs-header">
-        <button class="source-tab-btn {{ 'is-active' if current_tab != 'docs' else '' }}" data-api-tab-target="config"
+        <button class="source-tab-btn {{ 'is-active' if current_tab not in ('docs', 'agent') else '' }}" data-api-tab-target="config"
             onclick="switchApiTab('config')" type="button">
             <i class="fas fa-sliders-h"></i> API 服务配置
         </button>
@@ -30,10 +30,14 @@
             onclick="switchApiTab('docs')" type="button">
             <i class="fas fa-book-bookmark"></i> 开发者 API 指南
         </button>
+        <button class="source-tab-btn {{ 'is-active' if current_tab == 'agent' else '' }}" data-api-tab-target="agent"
+            onclick="switchApiTab('agent')" type="button">
+            <i class="fas fa-terminal"></i> CLI &amp; MCP 接入指南
+        </button>
     </div>
 
 <!-- TAB 1: API 服务配置 -->
-<div id="tab-pane-config" class="api-tab-pane {{ '' if current_tab != 'docs' else 'hidden' }} space-y-6">
+<div id="tab-pane-config" class="api-tab-pane {{ '' if current_tab not in ('docs', 'agent') else 'hidden' }} space-y-6">
 
     <!-- 1. REST API 开放接口服务控制 -->
     <section class="admin-panel">
@@ -999,6 +1003,230 @@ curl -X POST "http://localhost:5004/api/v1/transfer" \
 
     </div>
 </div>
+
+<!-- TAB 3: CLI & MCP 接入指南 -->
+<div id="tab-pane-agent" class="api-tab-pane {{ '' if current_tab == 'agent' else 'hidden' }} space-y-6">
+    <!-- 顶部说明卡片 -->
+    <div class="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 rounded-2xl p-6 sm:p-7 text-white shadow-sm">
+        <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+            <div class="space-y-2 max-w-3xl">
+                <div class="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-200 border border-indigo-400/30 text-xs font-medium">
+                    <i class="fas fa-robot"></i>
+                    <span>人机通用 CLI + 双传输 MCP Server + 分级令牌授权</span>
+                </div>
+                <h2 class="text-xl sm:text-2xl font-bold tracking-tight">Pan-Relay CLI &amp; MCP 接入指南</h2>
+                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                    一份应用令牌（<code class="font-mono text-amber-300">pr_xxx</code>）通吃 REST API、命令行工具 <code class="font-mono text-emerald-300">panrelay</code> 与 MCP 服务 <code class="font-mono text-sky-300">panrelay-mcp</code>。支持本机个人直连，也支持按人签发最小权限令牌对外安全分发，且永不暴露网盘 Cookie/Token 或删除能力。
+                </p>
+            </div>
+            <div class="flex flex-wrap gap-2 flex-shrink-0">
+                <button type="button" onclick="switchApiTab('config'); setTimeout(() => document.getElementById('apiTokensPanel')?.scrollIntoView({behavior:'smooth'}), 80);"
+                    class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white text-slate-900 hover:bg-slate-100 transition-colors">
+                    <i class="fas fa-key text-indigo-600"></i> 去签发分级令牌
+                </button>
+                <a href="/api/v1/docs#sec-agent-cli-mcp" target="_blank"
+                    class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white/10 hover:bg-white/20 text-white border border-white/15 transition-colors">
+                    <i class="fas fa-arrow-up-right-from-square"></i> 公开文档页
+                </a>
+            </div>
+        </div>
+    </div>
+
+    <!-- 1. 三步快速上手 & 权限 Scope 矩阵 -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <section class="admin-panel lg:col-span-5">
+            <div class="admin-panel-header">
+                <div class="admin-panel-title-area">
+                    <h3 class="admin-panel-title"><i class="fas fa-list-ol text-indigo-600"></i> 1. 三步完成接入</h3>
+                </div>
+            </div>
+            <div class="admin-panel-body space-y-3 text-xs text-slate-600">
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                    <div class="font-bold text-slate-800 mb-1">步骤 1：按用途签发分级令牌</div>
+                    <p>在「API 服务配置 → Agent / 应用分级令牌」新建令牌并勾选所需 Scope（明文仅展示一次，库内只存 SHA-256 哈希）。</p>
+                </div>
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                    <div class="font-bold text-slate-800 mb-1">步骤 2：选择 CLI 或 MCP 接入</div>
+                    <p>终端与带 Shell 的编码 Agent 优先用 <code class="font-mono text-slate-800">panrelay</code> CLI（0 常驻 Token 开销）；无 Shell 桌面端或远程多用户接入用 <code class="font-mono text-slate-800">panrelay-mcp</code>。</p>
+                </div>
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                    <div class="font-bold text-slate-800 mb-1">步骤 3：校验授权与生效范围</div>
+                    <p>执行 <code class="font-mono text-slate-800">panrelay auth status</code> 或调用 <code class="font-mono text-slate-800">GET /api/v1/auth/me</code> 确认权限；不再使用时在后台一键停用或吊销。</p>
+                </div>
+            </div>
+        </section>
+
+        <section class="admin-panel lg:col-span-7">
+            <div class="admin-panel-header">
+                <div class="admin-panel-title-area">
+                    <h3 class="admin-panel-title"><i class="fas fa-shield-halved text-emerald-600"></i> 2. 分级权限范围（Scopes）速查</h3>
+                </div>
+            </div>
+            <div class="admin-panel-body">
+                <div class="overflow-x-auto rounded-xl border border-slate-200/80">
+                    <table class="w-full text-left text-xs">
+                        <thead class="bg-slate-50 text-slate-500 border-b border-slate-200/80">
+                            <tr>
+                                <th class="px-3 py-2 font-semibold">Scope</th>
+                                <th class="px-3 py-2 font-semibold">对应 CLI / MCP / API 能力</th>
+                                <th class="px-3 py-2 font-semibold">建议发放对象</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100 bg-white">
+                            <tr>
+                                <td class="px-3 py-2.5"><code class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono">search</code></td>
+                                <td class="px-3 py-2.5 text-slate-700">搜索全网/自有库资源、单条与批量链接验活</td>
+                                <td class="px-3 py-2.5 text-slate-500">普通外部用户、只读搜索助手</td>
+                            </tr>
+                            <tr>
+                                <td class="px-3 py-2.5"><code class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono">transfer</code></td>
+                                <td class="px-3 py-2.5 text-slate-700">动态转存换链（<code class="font-mono">/api/v1/transfer</code>，受过期清理管理）</td>
+                                <td class="px-3 py-2.5 text-slate-500">合作方、下游分销或自动换链 Agent</td>
+                            </tr>
+                            <tr>
+                                <td class="px-3 py-2.5"><code class="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 font-mono">metrics</code></td>
+                                <td class="px-3 py-2.5 text-slate-700">查自有资源库、转化总览/排行与单资源历史趋势</td>
+                                <td class="px-3 py-2.5 text-slate-500">数据分析、运营复盘 Agent</td>
+                            </tr>
+                            <tr>
+                                <td class="px-3 py-2.5"><code class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-mono">admin</code></td>
+                                <td class="px-3 py-2.5 text-slate-700">含以上全部，另加永久入库（<code class="font-mono">/api/v1/save</code>）、同步转化、查脱敏账号容量</td>
+                                <td class="px-3 py-2.5 text-slate-500">仅限站长自用 CLI / 本机 MCP</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <p class="mt-2.5 text-[11px] text-slate-500">
+                    <i class="fas fa-lock text-slate-400 me-1"></i>
+                    安全边界：即使拥有 <code class="font-mono">admin</code> 权限，CLI 与 MCP 也绝不返回网盘 Cookie/Refresh Token，也不暴露删除网盘文件或修改后台配置的接口；单令牌独立遵循后台配置的每分钟频控上限。
+                </p>
+            </div>
+        </section>
+    </div>
+
+    <!-- 2. CLI 使用指南 -->
+    <section class="admin-panel">
+        <div class="admin-panel-header flex items-center justify-between">
+            <div class="admin-panel-title-area">
+                <h3 class="admin-panel-title"><i class="fas fa-terminal text-slate-700"></i> 3. <code class="font-mono">panrelay</code> CLI 命令行使用指南</h3>
+                <p class="text-xs text-slate-500 mt-0.5">全部命令支持 <code class="font-mono">--json</code>（供 Agent/管道解析）、<code class="font-mono">--url</code> 与 <code class="font-mono">--token</code> 临时覆盖</p>
+            </div>
+            <button type="button" class="btn btn-outline-secondary btn-sm text-xs"
+                onclick="copyGuideCode('guideCliCommands', this)">
+                <i class="fas fa-copy me-1"></i> 复制命令速查
+            </button>
+        </div>
+        <div class="admin-panel-body space-y-3">
+            <pre id="guideCliCommands" class="p-4 rounded-xl bg-slate-900 text-slate-100 text-xs font-mono overflow-x-auto leading-relaxed"># 1) 登录保存令牌（自动以 0600 权限写入 ~/.config/panrelay/config.json，也可用环境变量 PAN_RELAY_URL / PAN_RELAY_TOKEN）
+panrelay auth login --url <span class="guide-origin">http://127.0.0.1:5004</span> --token pr_your_token
+panrelay auth status
+
+# 2) 服务状态与脱敏账号容量（accounts 需 admin 权限）
+panrelay status
+panrelay accounts
+
+# 3) 搜索资源与链接验活（需 search 权限）
+panrelay search "剧名关键词" --scope all --limit 15
+panrelay search "剧名关键词" --scope own --cloud 百度网盘 --json
+panrelay check "https://pan.baidu.com/s/1xxxx"
+
+# 4) 动态换链（transfer 权限） vs 永久持久化入库（admin 权限）
+panrelay transfer "https://pan.baidu.com/s/1xxxx" --title "资源名称"
+panrelay save "https://pan.baidu.com/s/1xxxx" --title "资源名称（全集）" --cloud 百度网盘
+
+# 5) 自有资源库与分享转化统计（metrics / admin 权限）
+panrelay resources --cloud 百度网盘 --sort view_count --page-size 20
+panrelay metrics summary --days 7 --limit 10
+panrelay metrics history 9 --limit 30
+panrelay metrics sync --force</pre>
+        </div>
+    </section>
+
+    <!-- 3. MCP 接入指南（本地 stdio + 远程多用户 Streamable HTTP） -->
+    <section class="admin-panel">
+        <div class="admin-panel-header">
+            <div class="admin-panel-title-area">
+                <h3 class="admin-panel-title"><i class="fas fa-plug-circle-bolt text-indigo-600"></i> 4. <code class="font-mono">panrelay-mcp</code> MCP Server 接入指南</h3>
+                <p class="text-xs text-slate-500 mt-0.5">支持本地 <code class="font-mono">stdio</code>（个人零端口直连）与远程 <code class="font-mono">Streamable HTTP</code>（单端点多用户按请求头令牌独立鉴权）</p>
+            </div>
+        </div>
+        <div class="admin-panel-body space-y-5">
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <!-- 模式 A：本地 stdio -->
+                <div class="rounded-xl border border-slate-200/80 bg-slate-50/70 p-4 space-y-2.5">
+                    <div class="flex items-center justify-between gap-2">
+                        <div>
+                            <span class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-bold">模式 A · 本机 stdio</span>
+                            <h4 class="text-xs font-bold text-slate-800 mt-1">Antigravity / Claude Code / Cursor / Codex</h4>
+                        </div>
+                        <button type="button" class="btn btn-outline-secondary btn-sm py-0.5 px-2 text-[11px]"
+                            onclick="copyGuideCode('guideMcpStdioJson', this)">复制 JSON</button>
+                    </div>
+                    <p class="text-[11px] text-slate-500">自动读取 <code class="font-mono">~/.config/panrelay/config.json</code> 或 <code class="font-mono">env</code> 中传入的令牌，无需额外常驻端口。</p>
+                    <pre id="guideMcpStdioJson" class="p-3 rounded-lg bg-slate-900 text-slate-100 text-[11px] font-mono overflow-x-auto leading-relaxed">{
+  "mcpServers": {
+    "pan-relay": {
+      "command": "/home/aycole/.local/bin/panrelay-mcp",
+      "args": []
+    }
+  }
+}</pre>
+                </div>
+
+                <!-- 模式 B：远程多用户 Streamable HTTP -->
+                <div class="rounded-xl border border-slate-200/80 bg-slate-50/70 p-4 space-y-2.5">
+                    <div class="flex items-center justify-between gap-2">
+                        <div>
+                            <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold">模式 B · 远程多用户 HTTP</span>
+                            <h4 class="text-xs font-bold text-slate-800 mt-1">对外分发给其他用户 / 远程 Agent / 工作流平台</h4>
+                        </div>
+                        <button type="button" class="btn btn-outline-secondary btn-sm py-0.5 px-2 text-[11px]"
+                            onclick="copyGuideCode('guideMcpHttpJson', this)">复制 JSON</button>
+                    </div>
+                    <p class="text-[11px] text-slate-500">服务端启动：<code class="font-mono text-slate-700">panrelay-mcp --transport streamable-http --host 127.0.0.1 --port 5005 --path /mcp</code>（默认强制校验每个客户端自己的 <code class="font-mono">Authorization</code> 请求头，绝不回退借用本机站长令牌）。</p>
+                    <pre id="guideMcpHttpJson" class="p-3 rounded-lg bg-slate-900 text-slate-100 text-[11px] font-mono overflow-x-auto leading-relaxed">{
+  "mcpServers": {
+    "pan-relay": {
+      "url": "<span class="guide-mcp-url">http://127.0.0.1:5005/mcp</span>",
+      "headers": {
+        "Authorization": "Bearer pr_your_scoped_token"
+      }
+    }
+  }
+}</pre>
+                </div>
+            </div>
+
+            <!-- 9 个 MCP 工具速查表 -->
+            <div>
+                <h4 class="text-xs font-bold text-slate-800 mb-2">已内置 MCP 工具清单（共 9 个，均无破坏性删除权限）</h4>
+                <div class="overflow-x-auto rounded-xl border border-slate-200/80">
+                    <table class="w-full text-left text-xs">
+                        <thead class="bg-slate-50 text-slate-500 border-b border-slate-200/80">
+                            <tr>
+                                <th class="px-3 py-2 font-semibold">工具名</th>
+                                <th class="px-3 py-2 font-semibold">属性</th>
+                                <th class="px-3 py-2 font-semibold">所需 Scope</th>
+                                <th class="px-3 py-2 font-semibold">能力说明</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100 bg-white">
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_status</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-slate-500">公开 / 任意</td><td class="px-3 py-2 text-slate-600">检查服务状态与当前令牌具备的权限范围</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_search_resources</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-indigo-600">search</td><td class="px-3 py-2 text-slate-600">按关键词、范围（all/own）与网盘筛选搜索资源</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_check_link</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-indigo-600">search</td><td class="px-3 py-2 text-slate-600">免登录检测网盘分享链接是否仍可访问</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_transfer_and_save</td><td class="px-3 py-2 text-amber-700">写入</td><td class="px-3 py-2 font-mono text-emerald-600">transfer / admin</td><td class="px-3 py-2 text-slate-600"><code class="font-mono">permanent=False</code> 动态换链；<code class="font-mono">permanent=True</code> 持久化入库</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_list_resources</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-sky-600">metrics</td><td class="px-3 py-2 text-slate-600">按关键词、网盘与转化指标排序查询自有资源库</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_get_metrics_summary</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-sky-600">metrics</td><td class="px-3 py-2 text-slate-600">获取全库浏览/转存总览、今日与周期增量、Top 排行</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_get_resource_metrics</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-sky-600">metrics</td><td class="px-3 py-2 text-slate-600">查看单条资源的历史转化快照序列</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_sync_share_metrics</td><td class="px-3 py-2 text-amber-700">同步</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">触发从百度/迅雷/夸克批量拉取最新分享浏览/转存数</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_list_accounts</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">查看脱敏后的网盘账号健康状态与剩余空间配额</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </section>
+</div>
 </div>
 
 <!-- ==========================================================================
@@ -1033,10 +1261,13 @@ curl -X POST "http://localhost:5004/api/v1/transfer" \
                 <select id="drawer-pg-endpoint"
                     class="w-full text-xs rounded-xl border border-slate-300 p-2.5 bg-slate-50 font-mono focus:bg-white focus:border-blue-500 focus:outline-none transition-colors">
                     <option value="status">GET /api/v1/status (系统运行状态)</option>
+                    <option value="auth_me">GET /api/v1/auth/me (校验分级令牌与权限范围)</option>
                     <option value="search_own">GET /api/v1/search (scope=own 仅收益库)</option>
                     <option value="search_all">GET /api/v1/search (scope=all 全网聚合)</option>
                     <option value="transfer">POST /api/v1/transfer (测试转存替换/前置拦截)</option>
                     <option value="link_check">POST /api/v1/link/check (单条链接免登录测活)</option>
+                    <option value="metrics">GET /api/v1/metrics (分享转化汇总与排行)</option>
+                    <option value="accounts">GET /api/v1/accounts (脱敏账号容量 · 需 admin)</option>
                 </select>
             </div>
 
@@ -1101,7 +1332,7 @@ curl -X POST "http://localhost:5004/api/v1/transfer" \
     function switchApiTab(targetTab) {
         const container = document.getElementById('apiConfigContainer');
         if (container) {
-            if (targetTab === 'docs') {
+            if (targetTab === 'docs' || targetTab === 'agent') {
                 container.classList.remove('max-w-4xl');
                 container.classList.add('max-w-7xl');
             } else {
@@ -1345,11 +1576,14 @@ console.log("转存结果 (422 为死链拦截):", transferData);`
         let body = null;
 
         if (apiKey) {
+            headers["Authorization"] = `Bearer ${apiKey}`;
             headers["X-API-Key"] = apiKey;
         }
 
         if (endpoint === "status") {
             url = "/api/v1/status";
+        } else if (endpoint === "auth_me") {
+            url = "/api/v1/auth/me";
         } else if (endpoint === "search_own") {
             url = `/api/v1/search?keyword=${encodeURIComponent(param || "黑神话")}&scope=own`;
         } else if (endpoint === "search_all") {
@@ -1371,6 +1605,10 @@ console.log("转存结果 (422 为死链拦截):", transferData);`
                 url: param || "https://pan.quark.cn/s/sample_link",
                 refresh: true
             });
+        } else if (endpoint === "metrics") {
+            url = "/api/v1/metrics?days=7&limit=10";
+        } else if (endpoint === "accounts") {
+            url = "/api/v1/accounts";
         }
 
         try {
@@ -1556,7 +1794,33 @@ console.log("转存结果 (422 为死链拦截):", transferData);`
         }
     }
 
+    function copyGuideCode(elId, btn) {
+        const el = document.getElementById(elId);
+        if (!el) return;
+        const text = (el.innerText || el.textContent || '').trim();
+        navigator.clipboard.writeText(text).then(() => {
+            if (!btn) return;
+            const oldHtml = btn.innerHTML;
+            btn.innerHTML = '<i class="fas fa-check text-emerald-600 me-1"></i> 已复制';
+            setTimeout(() => { btn.innerHTML = oldHtml; }, 1800);
+        }).catch(() => {});
+    }
+
+    function hydrateAgentGuideOrigin() {
+        const origin = window.location.origin;
+        document.querySelectorAll('.guide-origin').forEach(el => {
+            el.textContent = origin;
+        });
+        const mcpUrl = origin.includes('127.0.0.1:5004') || origin.includes('localhost:5004')
+            ? origin.replace(':5004', ':5005') + '/mcp'
+            : origin + '/mcp';
+        document.querySelectorAll('.guide-mcp-url').forEach(el => {
+            el.textContent = mcpUrl;
+        });
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
+        hydrateAgentGuideOrigin();
         loadApiTokensList();
     });
 </script>

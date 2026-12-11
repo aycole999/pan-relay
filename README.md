@@ -12,6 +12,7 @@
   <a href="#-支持的网盘矩阵">支持网盘</a> •
   <a href="#-部署指南">部署指南</a> •
   <a href="#-开放-rest-api-与无头部署">开放 API</a> •
+  <a href="#-agent-接入cli--mcp-与分级授权">CLI &amp; MCP</a> •
   <a href="#-网盘凭据快速配置">凭据配置</a> •
   <a href="#-联系作者">联系作者</a>
 </p>
@@ -171,6 +172,26 @@ X-API-Key: your_transfer_key
 > 📖 完整的 OpenAPI 接口参数、流式 SSE 搜索推流与响应 Payload 字典，详见 [REST API 开发者接入规范](docs/api_v1_docs.md)。
 
 搜索结果会在原有标题、链接、网盘和提取码字段外，按来源提供时间、简介、封面、来源分类及具体来源标识；上游安全的额外字段保存在 `metadata` 中。字段详情和可选性见 API 指南。
+
+---
+
+## 🤖 Agent 接入：CLI / MCP 与分级授权
+
+Pan-Relay 内置**分级应用令牌体系（Scoped API Tokens）**以及共用同一 HTTP 底座的 **`panrelay` CLI** 与 **`panrelay-mcp` MCP Server**，同时内置了分享链接转化数据看板（百度 / 迅雷 / 夸克浏览、转存与历史趋势）：
+
+1. **后台签发分级令牌**：登录管理后台打开 **开放 API 配置 → Agent / 应用分级令牌**（`/admin/api-config`），按需勾选 `search` / `transfer` / `metrics` / `admin` 权限并配置单令牌频控与有效期（库内仅存 SHA-256 哈希，随时可单独停用或吊销）。
+2. **后台内置可视化指南**：直接访问 **`/admin/api-config?tab=agent`**（或对外文档 **`/api/v1/docs#sec-agent-cli-mcp`**），支持一键复制 CLI 命令与 MCP JSON 接入配置。
+3. **CLI 快速接入**：
+   ```bash
+   panrelay auth login --url http://127.0.0.1:5004 --token pr_xxx
+   panrelay search "关键词" --scope all --limit 15
+   panrelay metrics summary --days 7
+   ```
+4. **MCP Server 双传输接入**（需安装可选依赖 `pip install -r requirements-mcp.txt`）：
+   - **本地 `stdio`**（Antigravity / Claude Code / Cursor / Codex）：配置执行 `python panrelay_mcp.py`（或 `panrelay-mcp`）。
+   - **远程多用户 `Streamable HTTP`**：运行 `python panrelay_mcp.py --transport streamable-http --host 127.0.0.1 --port 5005 --path /mcp`，每个外部客户端在请求头携带自己的 `Authorization: Bearer pr_xxx` 透传鉴权。
+
+> 📖 完整分级权限说明、CLI 命令表、MCP 工具清单与 systemd 示例，详见 [Agent CLI & MCP 接入指南](docs/agent_cli_mcp_guide.md)。
 
 ---
 

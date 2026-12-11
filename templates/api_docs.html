@@ -40,6 +40,7 @@
                 <a href="#sec-endpoints" class="hover:text-blue-600 transition-colors">接口规范</a>
                 <a href="#sec-schema" class="hover:text-blue-600 transition-colors">数据字典</a>
                 <a href="#sec-snippets" class="hover:text-blue-600 transition-colors">代码示例</a>
+                <a href="#sec-agent-cli-mcp" class="hover:text-blue-600 transition-colors">CLI &amp; MCP</a>
                 <a href="#sec-playground" class="hover:text-blue-600 transition-colors">在线测试</a>
             </nav>
 
@@ -564,6 +565,50 @@ curl -X POST "http://localhost:5004/api/v1/transfer" \
             </div>
         </section>
 
+        <!-- 5.5 CLI & MCP 接入指南（含分级令牌授权） -->
+        <section id="sec-agent-cli-mcp" class="bg-white rounded-xl border border-slate-200/80 p-6 shadow-xs space-y-5">
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-slate-100 pb-4">
+                <div>
+                    <h2 class="text-xl font-bold text-slate-900 flex items-center gap-2">
+                        <i class="fas fa-terminal text-indigo-600"></i> CLI &amp; MCP 接入指南（分级授权）
+                    </h2>
+                    <p class="text-xs text-slate-500 mt-1">支持按人签发 <code class="font-mono">pr_xxx</code> 应用令牌（<code class="font-mono">search</code> / <code class="font-mono">transfer</code> / <code class="font-mono">metrics</code> / <code class="font-mono">admin</code>），同一套令牌通吃 REST、CLI 与远程 MCP。</p>
+                </div>
+                <a href="/admin/api-config?tab=agent" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100">
+                    <i class="fas fa-key"></i> 后台令牌与完整指南
+                </a>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div class="rounded-xl bg-slate-50 border border-slate-200/80 p-4 space-y-2">
+                    <div class="text-xs font-bold text-slate-800"><i class="fas fa-code text-slate-500 mr-1"></i> panrelay CLI 快速上手</div>
+                    <pre class="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs font-mono overflow-x-auto leading-relaxed"># 登录保存令牌（0600 权限保存至 ~/.config/panrelay/config.json）
+panrelay auth login --url <span class="public-guide-origin">http://127.0.0.1:5004</span> --token pr_your_token
+panrelay auth status
+
+# 常用命令（均支持 --json）
+panrelay search "关键词" --scope all --limit 15
+panrelay check "https://pan.baidu.com/s/1xxxx"
+panrelay transfer "https://pan.baidu.com/s/1xxxx" --title "资源名"
+panrelay metrics summary --days 7</pre>
+                </div>
+                <div class="rounded-xl bg-slate-50 border border-slate-200/80 p-4 space-y-2">
+                    <div class="text-xs font-bold text-slate-800"><i class="fas fa-plug text-indigo-500 mr-1"></i> 远程 MCP（Streamable HTTP）接入</div>
+                    <pre class="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs font-mono overflow-x-auto leading-relaxed">{
+  "mcpServers": {
+    "pan-relay": {
+      "url": "<span class="public-guide-mcp-url">http://127.0.0.1:5005/mcp</span>",
+      "headers": {
+        "Authorization": "Bearer pr_your_scoped_token"
+      }
+    }
+  }
+}</pre>
+                    <p class="text-[11px] text-slate-500">远程 MCP 强制透传请求头中的独立令牌给后端按 Scope 鉴权，无请求头访问受保护工具返回 <code class="font-mono">401</code>，越权返回 <code class="font-mono">403</code>。</p>
+                </div>
+            </div>
+        </section>
+
         <!-- 6. 在线体验与调试测试 Drawer / Panel -->
         <section id="sec-playground" class="bg-white rounded-xl border border-slate-200/80 p-6 shadow-xs space-y-6">
             <div class="flex items-center justify-between border-b border-slate-100 pb-4">
@@ -580,10 +625,12 @@ curl -X POST "http://localhost:5004/api/v1/transfer" \
                         <label class="block text-xs font-bold text-slate-700 mb-1">测试接口</label>
                         <select id="pg-endpoint" class="w-full text-xs rounded-lg border border-slate-300 p-2.5 bg-slate-50 focus:bg-white font-mono">
                             <option value="status">GET /api/v1/status (系统运行状态)</option>
+                            <option value="auth_me">GET /api/v1/auth/me (校验当前令牌与权限范围)</option>
                             <option value="search_own">GET /api/v1/search (搜索: scope=own 仅收益库)</option>
                             <option value="search_all">GET /api/v1/search (搜索: scope=all 全网聚合)</option>
                             <option value="transfer">POST /api/v1/transfer (测试转存替换/前置拦截)</option>
                             <option value="link_check">POST /api/v1/link/check (单条链接免登录测活)</option>
+                            <option value="metrics">GET /api/v1/metrics (分享转化汇总与排行)</option>
                         </select>
                     </div>
 
@@ -733,11 +780,14 @@ main();`
             let body = null;
 
             if (apiKey) {
+                headers["Authorization"] = `Bearer ${apiKey}`;
                 headers["X-API-Key"] = apiKey;
             }
 
             if (endpoint === "status") {
                 url = "/api/v1/status";
+            } else if (endpoint === "auth_me") {
+                url = "/api/v1/auth/me";
             } else if (endpoint === "search_own") {
                 url = `/api/v1/search?keyword=${encodeURIComponent(param || "黑神话")}&scope=own`;
             } else if (endpoint === "search_all") {
@@ -760,6 +810,8 @@ main();`
                     url: param.startsWith("http") ? param : "https://pan.quark.cn/s/sample_link",
                     refresh: true
                 });
+            } else if (endpoint === "metrics") {
+                url = "/api/v1/metrics?days=7&limit=10";
             }
 
             try {
@@ -778,6 +830,15 @@ main();`
                 outputEl.textContent = `// 请求失败: ${err.message}`;
             }
         }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            const origin = window.location.origin;
+            document.querySelectorAll('.public-guide-origin').forEach(el => { el.textContent = origin; });
+            const mcpUrl = origin.includes('127.0.0.1:5004') || origin.includes('localhost:5004')
+                ? origin.replace(':5004', ':5005') + '/mcp'
+                : origin + '/mcp';
+            document.querySelectorAll('.public-guide-mcp-url').forEach(el => { el.textContent = mcpUrl; });
+        });
     </script>
 </body>
 </html>

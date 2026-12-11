@@ -194,10 +194,21 @@ class TestScopedAuthAndRoutes(unittest.TestCase):
         self.assertEqual(self.client.get("/admin/api/tokens").status_code, 401)
         self.client.set_cookie("token", self.admin_jwt)
 
-        # 页面包含令牌管理面板
-        page = self.client.get("/admin/api-config")
+        # 页面包含令牌管理面板及 CLI & MCP 接入指南 Tab
+        page = self.client.get("/admin/api-config?tab=agent")
         self.assertEqual(page.status_code, 200)
-        self.assertIn("apiTokensPanel", page.get_data(as_text=True))
+        page_html = page.get_data(as_text=True)
+        self.assertIn("apiTokensPanel", page_html)
+        self.assertIn("tab-pane-agent", page_html)
+        self.assertIn("panrelay-mcp", page_html)
+        self.assertIn("pan_transfer_and_save", page_html)
+
+        # 公开文档 HTML 与 JSON 规范均包含 CLI & MCP 指南
+        docs_html = self.client.get("/api/v1/docs").get_data(as_text=True)
+        self.assertIn("sec-agent-cli-mcp", docs_html)
+        docs_json = self.client.get("/api/v1/docs?format=json").get_json()
+        self.assertIn("cli_and_mcp", docs_json)
+        self.assertEqual(docs_json["cli_and_mcp"]["guide_page"], "/admin/api-config?tab=agent")
 
         # 创建 -> 列表 -> 停用 -> 删除
         create_resp = self.client.post(

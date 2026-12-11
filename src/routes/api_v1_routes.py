@@ -813,11 +813,48 @@ def api_docs():
             {
                 "path": "/api/v1/metrics",
                 "method": "GET",
-                "summary": "获取分享链接转化统计汇总与热门排行 (浏览/转存/转化率)",
-                "headers": {"X-API-Key": "若后台配置了 API Key 则必填", "Authorization": "Bearer <API_KEY>"},
+                "summary": "获取分享链接转化统计汇总与热门排行 (浏览/转存/转化率；需 metrics 权限)",
+                "headers": {"Authorization": "Bearer <pr_token>", "X-API-Key": "可选兼容头"},
                 "parameters": {"days": "增量窗口天数 (1/7/30/90/180/0，默认 7)", "limit": "热门资源条数 (默认 10)"},
             },
+            {
+                "path": "/api/v1/resources/<resource_id>/metrics",
+                "method": "GET",
+                "summary": "获取单条资源的实时转化指标与历史趋势快照 (需 metrics 权限)",
+                "headers": {"Authorization": "Bearer <pr_token>"},
+            },
+            {
+                "path": "/api/v1/auth/me",
+                "method": "GET",
+                "summary": "校验当前应用令牌有效性并返回权限范围 scopes",
+                "headers": {"Authorization": "Bearer <pr_token>"},
+            },
+            {
+                "path": "/api/v1/save",
+                "method": "POST",
+                "summary": "持久化转存外部链接并写入站长资源库 (需 admin 权限)",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+            },
+            {
+                "path": "/api/v1/metrics/sync",
+                "method": "POST",
+                "summary": "手动触发从各网盘批量拉取最新分享转化指标 (需 admin 权限)",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+            },
+            {
+                "path": "/api/v1/accounts",
+                "method": "GET",
+                "summary": "查看脱敏后的网盘账号池状态与剩余容量配额 (需 admin 权限，不返回凭据)",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+            },
         ],
+        "cli_and_mcp": {
+            "scopes": ["search", "transfer", "metrics", "admin"],
+            "cli_login": "panrelay auth login --url <base_url> --token <pr_token>",
+            "mcp_stdio": "panrelay-mcp",
+            "mcp_streamable_http": "panrelay-mcp --transport streamable-http --host 127.0.0.1 --port 5005 --path /mcp",
+            "guide_page": "/admin/api-config?tab=agent",
+        },
     }
 
     accept = request.headers.get("Accept", "")
