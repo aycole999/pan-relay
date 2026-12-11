@@ -669,9 +669,71 @@ class BaiduPanClient(BasePanClient):
 
         return info
 
+    def list_share_metrics(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """批量拉取百度网盘账号下分享记录的浏览/转存/下载数据。"""
+        results: List[Dict[str, Any]] = []
+        target = max(1, int(limit or 100))
+        page = 1
+        while len(results) < target:
+            page_size = min(100, target - len(results))
+            resp = self._request(
+                "GET",
+                "https://pan.baidu.com/share/record",
+                params={
+                    "clienttype": "0",
+                    "app_id": "250528",
+                    "web": "1",
+                    "page": str(page),
+                    "num": str(page_size),
+                    "order": "ctime",
+                    "desc": "1",
+                },
+            )
+            if not isinstance(resp, dict) or resp.get("errno") != 0:
+                logger.warning("百度网盘获取分享统计失败: %s", resp)
+                break
+            rows = resp.get("list") or []
+            if not rows:
+                break
+            for item in rows:
+                shorturl = str(item.get("shorturl") or "").strip()
+                shortlink = str(item.get("shortlink") or "").strip()
+                if not shorturl and shortlink:
+                    m = re.search(r"/s/([^?#/]+)", shortlink)
+                    shorturl = m.group(1) if m else ""
+                if not shorturl:
+                    continue
+                if not shortlink:
+                    shortlink = f"https://pan.baidu.com/s/{shorturl}"
+                raw_status = item.get("status")
+                status = "ok" if raw_status in (0, "0", None) else "expired"
+                results.append(
+                    {
+                        "share_key": shorturl,
+                        "share_url": shortlink,
+                        "title": str(item.get("typicalPath") or ""),
+                        "view_count": _safe_non_neg_int(item.get("vCnt")),
+                        "save_count": _safe_non_neg_int(item.get("tCnt")),
+                        "download_count": _safe_non_neg_int(item.get("dCnt")),
+                        "status": status,
+                    }
+                )
+            if len(rows) < page_size:
+                break
+            page += 1
+        return results
+
     @staticmethod
     def _to_json(value: Any) -> str:
         import json
 
         return json.dumps(value, ensure_ascii=False)
+
+
+def _safe_non_neg_int(val: Any) -> Optional[int]:
+    try:
+        num = int(val)
+        return num if num >= 0 else None
+    except (TypeError, ValueError):
+        return None
 

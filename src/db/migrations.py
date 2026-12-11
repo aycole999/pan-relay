@@ -125,11 +125,43 @@ def migrate_cookie_config_to_accounts(conn: sqlite3.Connection) -> None:
         )
 
 
+def ensure_share_metrics_schema(conn: sqlite3.Connection) -> None:
+    """
+    v3：为 resources 表补充分享转化统计字段，并创建历史快照表 share_metrics_snapshots。
+    """
+    res_cols = _columns(conn, "resources")
+    if res_cols:
+        for col_name, col_type in (
+            ("view_count", "INTEGER DEFAULT NULL"),
+            ("save_count", "INTEGER DEFAULT NULL"),
+            ("download_count", "INTEGER DEFAULT NULL"),
+            ("metrics_updated_at", "DATETIME DEFAULT NULL"),
+        ):
+            if col_name not in res_cols:
+                conn.execute(f"ALTER TABLE resources ADD COLUMN {col_name} {col_type};")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS share_metrics_snapshots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          resource_id INTEGER NOT NULL,
+          account_id INTEGER DEFAULT NULL,
+          cloud_name TEXT NOT NULL,
+          view_count INTEGER DEFAULT NULL,
+          save_count INTEGER DEFAULT NULL,
+          download_count INTEGER DEFAULT NULL,
+          captured_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_metrics_res_time ON share_metrics_snapshots(resource_id, captured_at DESC);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_metrics_captured ON share_metrics_snapshots(captured_at DESC);")
+
+
 MigrationFn = Callable[[sqlite3.Connection], None]
 
 MIGRATIONS: List[Tuple[int, str, MigrationFn]] = [
     (1, "基线：补齐历史字段与求片工单表", ensure_legacy_columns),
     (2, "旧版 cookie_config 凭据导入账号池", migrate_cookie_config_to_accounts),
+    (3, "补齐分享转化统计字段与历史快照表", ensure_share_metrics_schema),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

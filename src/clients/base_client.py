@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 class BasePanClient(ABC):
@@ -66,4 +66,21 @@ class BasePanClient(ABC):
             "used_space_bytes": 0,
             "vip_status": 0,
         }
+
+    def list_share_metrics(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """
+        批量拉取当前账号下近期分享链接的转化指标（浏览/转存/下载）。
+        返回元素格式：
+        {
+            "share_key": str,
+            "share_url": str,
+            "title": str,
+            "view_count": Optional[int],
+            "save_count": Optional[int],
+            "download_count": Optional[int],
+            "status": str,  # ok / expired / deleted / unknown
+        }
+        不支持的网盘默认返回空列表。
+        """
+        return []
 

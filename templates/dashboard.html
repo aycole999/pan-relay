@@ -602,6 +602,143 @@
     </div>
 
     <!-- =========================================================================
+         分享链接转化数据模块（各绑定网盘浏览量、转存量、转化率与热门排行）
+         ========================================================================= -->
+    {% set sm = summary.share_metrics or {} %}
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <!-- 左侧：转化汇总与分网盘概览 (5 cols) -->
+        <div class="lg:col-span-5 bg-white p-5 sm:p-6 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between space-y-4">
+            <div>
+                <div class="flex items-center justify-between pb-3.5 border-b border-slate-100 gap-2">
+                    <div class="flex items-center space-x-2.5">
+                        <div class="w-8 h-8 rounded-xl bg-emerald-50/80 flex items-center justify-center text-emerald-600">
+                            <i class="fas fa-chart-line text-xs"></i>
+                        </div>
+                        <div>
+                            <h2 class="text-sm font-bold text-slate-900 tracking-tight">分享转化概览</h2>
+                            <p class="text-xs text-slate-400" id="shareMetricsSyncTime">
+                                {% if sm.last_synced_at %}同步于 {{ sm.last_synced_at }}{% else %}支持百度、迅雷、夸克自动同步{% endif %}
+                            </p>
+                        </div>
+                    </div>
+                    <button type="button" id="dashboardSyncMetricsBtn" onclick="syncDashboardShareMetrics()"
+                        class="px-2.5 py-1 rounded-lg text-xs font-medium bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/70 transition flex items-center gap-1 cursor-pointer">
+                        <i class="fas fa-sync-alt text-[10px]" id="dashboardSyncMetricsIcon"></i>
+                        <span>同步转化</span>
+                    </button>
+                </div>
+
+                <div class="grid grid-cols-2 gap-3 mt-4">
+                    <div class="p-3 rounded-xl bg-slate-50/80 border border-slate-100">
+                        <div class="text-xs text-slate-500">累计分享浏览</div>
+                        <div class="mt-1 flex items-baseline gap-1.5">
+                            <span class="text-xl font-extrabold font-mono text-slate-900" id="sm-total-views">{{ sm.total_views or 0 }}</span>
+                            {% if (sm.today_views_delta or 0) > 0 %}
+                            <span class="text-xs font-mono text-blue-600">+{{ sm.today_views_delta }} 今日</span>
+                            {% endif %}
+                        </div>
+                    </div>
+                    <div class="p-3 rounded-xl bg-emerald-50/60 border border-emerald-100">
+                        <div class="text-xs text-emerald-700">累计分享转存</div>
+                        <div class="mt-1 flex items-baseline gap-1.5">
+                            <span class="text-xl font-extrabold font-mono text-emerald-700" id="sm-total-saves">{{ sm.total_saves or 0 }}</span>
+                            {% if (sm.today_saves_delta or 0) > 0 %}
+                            <span class="text-xs font-mono text-emerald-600">+{{ sm.today_saves_delta }} 今日</span>
+                            {% endif %}
+                        </div>
+                    </div>
+                    <div class="p-3 rounded-xl bg-indigo-50/50 border border-indigo-100">
+                        <div class="text-xs text-indigo-700" title="仅统计公开转存数的网盘链接，避免不同口径混淆">平均转存率</div>
+                        <div class="mt-1 text-xl font-extrabold font-mono text-indigo-700" id="sm-save-rate">
+                            {% if sm.save_rate is not none %}{{ sm.save_rate }}%{% else %}—{% endif %}
+                        </div>
+                    </div>
+                    <div class="p-3 rounded-xl bg-slate-50/80 border border-slate-100">
+                        <div class="text-xs text-slate-500">已追踪分享链接</div>
+                        <div class="mt-1 flex items-baseline gap-1.5">
+                            <span class="text-xl font-extrabold font-mono text-slate-900" id="sm-tracked-count">{{ sm.tracked_count or 0 }}</span>
+                            <span class="text-xs text-slate-400">条</span>
+                        </div>
+                    </div>
+                </div>
+
+                {% if sm.cloud_breakdown %}
+                <div class="mt-4 pt-3 border-t border-slate-100 space-y-1.5" id="sm-cloud-breakdown">
+                    {% for item in sm.cloud_breakdown %}
+                    <div class="flex items-center justify-between text-xs py-1">
+                        <span class="text-slate-700 font-medium">{{ item.cloud_name }} <span class="text-slate-400 font-mono">({{ item.tracked_count }}/{{ item.total_resources }})</span></span>
+                        <span class="font-mono text-slate-600">
+                            {{ item.total_views }} 览 ·
+                            {% if item.total_saves is not none %}
+                            <strong class="text-emerald-700">{{ item.total_saves }} 存</strong>{% if item.save_rate is not none %} ({{ item.save_rate }}%){% endif %}
+                            {% else %}
+                            <span class="text-slate-400" title="平台接口未公开转存数">转存—</span>
+                            {% endif %}
+                        </span>
+                    </div>
+                    {% endfor %}
+                </div>
+                {% endif %}
+            </div>
+        </div>
+
+        <!-- 右侧：热门转化资源排行 Top 8 (7 cols) -->
+        <div class="lg:col-span-7 bg-white p-5 sm:p-6 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col justify-between">
+            <div>
+                <div class="flex items-center justify-between pb-3.5 border-b border-slate-100">
+                    <div class="flex items-center space-x-2.5">
+                        <div class="w-8 h-8 rounded-xl bg-blue-50/80 flex items-center justify-center text-blue-600">
+                            <i class="fas fa-trophy text-xs"></i>
+                        </div>
+                        <div>
+                            <h2 class="text-sm font-bold text-slate-900 tracking-tight">分享转化排行 Top 8</h2>
+                            <p class="text-xs text-slate-400">按转存量与浏览量排序，直观查看分享是否有转化</p>
+                        </div>
+                    </div>
+                    <a href="{{ url_for('resources.resources_page') }}"
+                        class="text-xs font-medium text-blue-600 hover:text-blue-700 flex items-center group">
+                        <span>全部资源</span>
+                        <i class="fas fa-arrow-right text-[8px] ml-1 group-hover:translate-x-0.5 transition-transform text-blue-400"></i>
+                    </a>
+                </div>
+
+                <div class="mt-3 divide-y divide-slate-100" id="sm-top-resources">
+                    {% if sm.top_resources %}
+                    {% for item in sm.top_resources %}
+                    <div class="py-2 flex items-center justify-between gap-3 hover:bg-slate-50/70 -mx-1 px-1.5 rounded-lg transition-colors">
+                        <div class="min-w-0 flex-1 flex items-center gap-2">
+                            <span class="w-5 h-5 rounded-md text-[11px] font-mono font-bold flex items-center justify-center flex-shrink-0 {% if loop.index <= 3 %}bg-blue-50 text-blue-600{% else %}bg-slate-100 text-slate-500{% endif %}">{{ loop.index }}</span>
+                            <div class="min-w-0 flex-1">
+                                <div class="text-xs font-medium text-slate-800 truncate" title="{{ item.name }}">{{ item.name }}</div>
+                            </div>
+                            <span class="px-1.5 py-0.5 rounded text-[11px] bg-slate-100 text-slate-600 flex-shrink-0">{{ item.cloud_name }}</span>
+                        </div>
+                        <div class="flex items-center gap-2.5 text-xs font-mono flex-shrink-0">
+                            <span class="text-slate-600">{{ item.view_count if item.view_count is not none else '—' }} 览</span>
+                            {% if item.save_count is not none %}
+                            <span class="text-emerald-700 font-semibold">{{ item.save_count }} 存</span>
+                            <span class="text-indigo-600 text-[11px]">{{ item.save_rate ~ '%' if item.save_rate is not none else '—' }}</span>
+                            {% else %}
+                            <span class="text-slate-400" title="平台接口未公开转存数">转存—</span>
+                            {% endif %}
+                            <a href="{{ item.share_link }}" target="_blank" rel="noopener noreferrer"
+                                class="text-slate-400 hover:text-blue-600 p-0.5" title="打开分享链接">
+                                <i class="fas fa-external-link-alt text-[10px]"></i>
+                            </a>
+                        </div>
+                    </div>
+                    {% endfor %}
+                    {% else %}
+                    <div class="py-8 text-center text-xs text-slate-400">
+                        暂无已同步的分享转化数据，点击左侧「同步转化」即可立即拉取
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- =========================================================================
          第三层级：基础设施与引擎集群矩阵 (3 大平衡模块 - 4 cols + 5 cols + 3 cols)
          ========================================================================= -->
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
@@ -1553,6 +1690,35 @@
                 iconEl.innerHTML = '<i class="fas fa-hdd text-xs"></i>';
             }
         }
+    }
+
+    function syncDashboardShareMetrics() {
+        const btn = document.getElementById('dashboardSyncMetricsBtn');
+        const icon = document.getElementById('dashboardSyncMetricsIcon');
+        if (btn && btn.disabled) return;
+        if (btn) btn.disabled = true;
+        if (icon) icon.classList.add('fa-spin');
+        fetch('/admin/api/resources/sync-metrics', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ limit: 200, force: true })
+        })
+            .then(r => r.json())
+            .then(res => {
+                if (res && res.success) {
+                    window.location.reload();
+                } else {
+                    alert((res && res.message) || '同步分享转化数据失败');
+                }
+            })
+            .catch(err => {
+                console.error('同步分享转化数据异常:', err);
+                alert('同步请求异常: ' + err.message);
+            })
+            .finally(() => {
+                if (btn) btn.disabled = false;
+                if (icon) icon.classList.remove('fa-spin');
+            });
     }
 
     function escapeHtml(str) {

@@ -68,6 +68,7 @@ def api_status():
             "transfer": "/api/v1/transfer",
             "link_check": "/api/v1/link/check",
             "resources": "/api/v1/resources",
+            "metrics": "/api/v1/metrics",
             "docs": "/api/v1/docs",
         },
     })
@@ -518,6 +519,30 @@ def api_list_resources():
     return jsonify({"success": True, "data": data})
 
 
+@api_v1_bp.route("/metrics", methods=["GET"])
+def api_share_metrics():
+    """
+    查看已同步的分享链接转化数据总览与排行（受公开 API 开关、API Key 与频控保护）
+    """
+    if not is_public_search_api_enabled():
+        return jsonify({"success": False, "message": "公开 API 接口当前已关闭"}), 403
+
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured()
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    allowed, err_msg, status_code = check_request_security()
+    if not allowed:
+        return jsonify({"success": False, "message": err_msg}), status_code
+
+    from src.services.share_metrics_service import get_metrics_summary
+
+    raw_days = request.args.get("days", default=7, type=int)
+    days = raw_days if raw_days in (1, 7, 30, 90, 180, 0) else 7
+    top_limit = max(1, min(request.args.get("limit", default=10, type=int), 50))
+    return jsonify({"success": True, "data": get_metrics_summary(days=days, top_limit=top_limit)})
+
+
 @api_v1_bp.route("/docs", methods=["GET"])
 def api_docs():
     """
@@ -588,6 +613,13 @@ def api_docs():
                 "summary": "获取已保存转存资源库列表 (受公开 API 开关、API Key 与频控保护)",
                 "headers": {"X-API-Key": "若后台配置了 API Key 则必填", "Authorization": "Bearer <API_KEY>"},
                 "parameters": {"page": "页码 (默认 1)", "page_size": "每页条数 (默认 10)", "search": "标题或链接关键字筛选 (可选)"},
+            },
+            {
+                "path": "/api/v1/metrics",
+                "method": "GET",
+                "summary": "获取分享链接转化统计汇总与热门排行 (浏览/转存/转化率)",
+                "headers": {"X-API-Key": "若后台配置了 API Key 则必填", "Authorization": "Bearer <API_KEY>"},
+                "parameters": {"days": "增量窗口天数 (1/7/30/90/180/0，默认 7)", "limit": "热门资源条数 (默认 10)"},
             },
         ],
     }

@@ -611,8 +611,73 @@ class QuarkPanClient(BasePanClient):
 
         return info
 
+    def list_share_metrics(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """批量拉取夸克网盘账号下分享记录的浏览/转存/下载数据。"""
+        results: List[Dict[str, Any]] = []
+        target = max(1, int(limit or 100))
+        page = 1
+        while len(results) < target:
+            page_size = min(50, target - len(results))
+            resp = self._request(
+                "GET",
+                "https://drive-pc.quark.cn/1/clouddrive/share/mypage/detail",
+                params={
+                    "pr": "ucpro",
+                    "fr": "pc",
+                    "_page": page,
+                    "_size": page_size,
+                    "_order_field": "created_at",
+                    "_order_type": "desc",
+                    "_fetch_total": 1,
+                    "_fetch_notify_follow": 1,
+                },
+            )
+            if not isinstance(resp, dict) or resp.get("code") != 0:
+                logger.warning("夸克网盘获取分享统计失败: %s", resp)
+                break
+            rows = (resp.get("data") or {}).get("list") or []
+            if not rows:
+                break
+            for item in rows:
+                pwd_id = str(item.get("pwd_id") or "").strip()
+                share_url = str(item.get("share_url") or "").strip()
+                if not pwd_id and share_url:
+                    pwd_id = self._extract_pwd_id(share_url)
+                if not pwd_id:
+                    continue
+                if not share_url:
+                    share_url = f"https://pan.quark.cn/s/{pwd_id}"
+                # click_pv 为 -1 时回退读取 visit_user_count
+                view_cnt = _safe_non_neg_int(item.get("click_pv"))
+                if view_cnt is None:
+                    view_cnt = _safe_non_neg_int(item.get("visit_user_count"))
+                status = "ok" if item.get("status") in (1, "1") else "expired"
+                results.append(
+                    {
+                        "share_key": pwd_id,
+                        "share_url": share_url,
+                        "title": str(item.get("title") or ""),
+                        "view_count": view_cnt,
+                        "save_count": _safe_non_neg_int(item.get("save_pv")),
+                        "download_count": _safe_non_neg_int(item.get("download_pv")),
+                        "status": status,
+                    }
+                )
+            if len(rows) < page_size:
+                break
+            page += 1
+        return results
+
     @staticmethod
     def _extract_pwd_id(url: str) -> str:
         match = re.search(r"/s/(\w+)", url)
         return match.group(1) if match else ""
+
+
+def _safe_non_neg_int(val: Any) -> Optional[int]:
+    try:
+        num = int(val)
+        return num if num >= 0 else None
+    except (TypeError, ValueError):
+        return None
 

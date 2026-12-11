@@ -611,6 +611,56 @@ class XunleiPanClient(BasePanClient):
 
         return info
 
+    def list_share_metrics(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """批量拉取迅雷网盘账号下分享记录的浏览量与状态（平台未公开转存数时返回 None）。"""
+        results: List[Dict[str, Any]] = []
+        target = max(1, int(limit or 100))
+        page_token = ""
+        while len(results) < target:
+            page_size = min(100, target - len(results))
+            params: Dict[str, Any] = {"limit": page_size}
+            if page_token:
+                params["page_token"] = page_token
+            resp = self._request_pan(
+                "GET",
+                "https://api-pan.xunlei.com/drive/v1/share/list",
+                params=params,
+                action="GET:/drive/v1/share/list",
+            )
+            if not isinstance(resp, dict) or resp.get("error_code"):
+                logger.warning("迅雷网盘获取分享统计失败: %s", resp)
+                break
+            rows = resp.get("data") or []
+            if not rows:
+                break
+            for item in rows:
+                share_id = str(item.get("share_id") or "").strip()
+                if not share_id:
+                    continue
+                share_url = str(item.get("share_url") or f"https://pan.xunlei.com/s/{share_id}").strip()
+                raw_status = str(item.get("share_status") or "").upper()
+                if raw_status == "OK":
+                    status = "ok"
+                elif raw_status in ("DELETED", "CANCELED", "EXPIRED"):
+                    status = "deleted"
+                else:
+                    status = "unknown"
+                results.append(
+                    {
+                        "share_key": share_id,
+                        "share_url": share_url,
+                        "title": str(item.get("title") or ""),
+                        "view_count": _safe_non_neg_int(item.get("view_count")),
+                        "save_count": _safe_non_neg_int(item.get("restore_count")),
+                        "download_count": None,
+                        "status": status,
+                    }
+                )
+            page_token = str(resp.get("next_page_token") or "").strip()
+            if not page_token:
+                break
+        return results
+
     @staticmethod
     def _parse_share_url(url: str, password: Optional[str] = None) -> Tuple[str, str]:
         if not url:
@@ -626,3 +676,11 @@ class XunleiPanClient(BasePanClient):
             share_match.group(1) if share_match else "",
             pwd,
         )
+
+
+def _safe_non_neg_int(val: Any) -> Optional[int]:
+    try:
+        num = int(val)
+        return num if num >= 0 else None
+    except (TypeError, ValueError):
+        return None

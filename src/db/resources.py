@@ -251,6 +251,10 @@ def list_resources(
             "is_replaced": "is_replaced",
             "origin_type": "origin_type",
             "checked_at": "checked_at",
+            "view_count": "COALESCE(view_count, -1)",
+            "save_count": "COALESCE(save_count, -1)",
+            "download_count": "COALESCE(download_count, -1)",
+            "metrics_updated_at": "metrics_updated_at",
             "created_at": "created_at",
             "updated_at": "updated_at",
         }
@@ -258,7 +262,10 @@ def list_resources(
         sort_order = "ASC" if order and order.lower() == "asc" else "DESC"
 
         query_sql = f"""
-        SELECT id, name, share_link, cloud_name, type, remarks, is_replaced, origin_type, health_status, health_message, checked_at, created_at, updated_at
+        SELECT id, name, share_link, cloud_name, type, remarks, account_id, is_replaced, origin_type,
+               health_status, health_message, checked_at,
+               view_count, save_count, download_count, metrics_updated_at,
+               created_at, updated_at
         FROM resources
         {where_clause}
         ORDER BY {sort_field} {sort_order}, id DESC
@@ -269,12 +276,9 @@ def list_resources(
         rows = cursor.fetchall()
 
         for r in rows:
-            if r.get("created_at"):
-                r["created_at"] = str(r["created_at"])
-            if r.get("updated_at"):
-                r["updated_at"] = str(r["updated_at"])
-            if r.get("checked_at"):
-                r["checked_at"] = str(r["checked_at"])
+            for ts_key in ("created_at", "updated_at", "checked_at", "metrics_updated_at"):
+                if r.get(ts_key):
+                    r[ts_key] = str(r[ts_key])
 
         data = {
             "items": rows,

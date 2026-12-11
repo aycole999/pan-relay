@@ -48,9 +48,12 @@ const exportSelectedBtn = document.getElementById('exportSelectedBtn');
 const lockSelectedBtn = document.getElementById('lockSelectedBtn');
 const deleteSelectedBtn = document.getElementById('deleteSelectedBtn');
 const auditAllResourcesBtn = document.getElementById('auditAllResourcesBtn');
+const syncMetricsBtn = document.getElementById('syncMetricsBtn');
 const cleanupDeadResourcesBtn = document.getElementById('cleanupDeadResourcesBtn');
 const auditSelectedBtn = document.getElementById('auditSelectedBtn');
 const kpiHealthStats = document.getElementById('kpiHealthStats');
+const kpiTotalViews = document.getElementById('kpiTotalViews');
+const kpiTotalSaves = document.getElementById('kpiTotalSaves');
 
 // 模态框与表单
 const addResourceForm = document.getElementById('addResourceForm');
@@ -270,6 +273,7 @@ async function loadResources() {
             updatePaginationControls();
             updateSelectionUI();
             loadHealthStats();
+            loadMetricsOverview();
         } else {
             showToast('加载资源失败: ' + (data.message || '未知错误'), 'danger');
         }
@@ -302,6 +306,7 @@ function updateResourceSortIcons() {
         'cloud_name': 'resourceSortIconCloudName',
         'type': 'resourceSortIconType',
         'health_status': 'resourceSortIconHealthStatus',
+        'view_count': 'resourceSortIconViewCount',
         'origin_type': 'resourceSortIconOriginType'
     };
 
@@ -329,6 +334,37 @@ function renderOriginTypeBadge(origin) {
     return '<span class="origin-badge origin-badge-manual" title="手动录入/已锁定资源（永久保留·免自动物理删除）"><span class="origin-dot"></span>永久保留</span>';
 }
 
+function renderMetricsCell(resource) {
+    const v = resource.view_count;
+    const s = resource.save_count;
+    const d = resource.download_count;
+    const updated = resource.metrics_updated_at || '';
+
+    if (v === null || v === undefined) {
+        if (s === null || s === undefined) {
+            return '<span class="text-xs text-slate-400" title="尚未同步或当前网盘暂不支持">--</span>';
+        }
+    }
+    const vText = (v !== null && v !== undefined) ? `${v} 览` : '— 览';
+    let sPart = '';
+    if (s !== null && s !== undefined) {
+        const rate = (v !== null && v !== undefined && v > 0) ? ` (${((s / v) * 100).toFixed(1)}%)` : '';
+        sPart = `<span class="text-emerald-700 font-semibold">${s} 存${rate}</span>`;
+    } else {
+        sPart = '<span class="text-slate-400" title="该网盘接口未公开转存数">转存—</span>';
+    }
+    const tipParts = [`浏览: ${v ?? '未公开'}`, `转存: ${s ?? '未公开'}`];
+    if (d !== null && d !== undefined) tipParts.push(`下载: ${d}`);
+    if (updated) tipParts.push(`同步于: ${updated}`);
+    const safeTip = escapeHtml(tipParts.join(' | '));
+
+    return `<button type="button" class="view-metrics-btn text-left text-xs leading-snug hover:text-blue-600 transition cursor-pointer" data-id="${resource.id}" title="${safeTip}">
+        <span class="font-mono text-slate-700 font-medium">${vText}</span>
+        <span class="text-slate-300 mx-0.5">·</span>
+        <span class="font-mono">${sPart}</span>
+    </button>`;
+}
+
 // 渲染表格
 function renderTable() {
     if (!resourcesTableBody) return;
@@ -336,7 +372,7 @@ function renderTable() {
 
     if (!resourcesData || resourcesData.length === 0) {
         const emptyRow = document.createElement('tr');
-        emptyRow.innerHTML = '<td colspan="9" class="text-center">暂无数据</td>';
+        emptyRow.innerHTML = '<td colspan="10" class="text-center">暂无数据</td>';
         resourcesTableBody.appendChild(emptyRow);
         return;
     }
@@ -358,6 +394,7 @@ function renderTable() {
             <td>${escapeHtml(resource.cloud_name || '-')}</td>
             <td>${escapeHtml(resource.type || '-')}</td>
             <td>${renderHealthStatusBadge(resource.health_status, resource.health_message, resource.checked_at)}</td>
+            <td>${renderMetricsCell(resource)}</td>
             <td>${renderOriginTypeBadge(resource.origin_type)}</td>
             <td class="col-sticky-action text-center">
                 <div class="action-buttons">
@@ -370,6 +407,11 @@ function renderTable() {
                             <i class="fas fa-ellipsis-v"></i>
                         </button>
                         <ul class="dropdown-menu dropdown-menu-end">
+                            <li>
+                                <a class="dropdown-item view-metrics-btn" href="javascript:void(0)" data-id="${resource.id}">
+                                    <i class="fas fa-chart-line me-2 text-blue-600"></i> 转化趋势
+                                </a>
+                            </li>
                             <li>
                                 <a class="dropdown-item check-health-btn" href="javascript:void(0)" data-id="${resource.id}">
                                     <i class="fas fa-heartbeat me-2 text-info"></i> 检测健康
@@ -525,6 +567,13 @@ function bindActionEvents() {
     // 选择
     document.querySelectorAll('.resource-row-checkbox').forEach(checkbox => {
         checkbox.addEventListener('change', () => toggleResourceSelection(parseInt(checkbox.getAttribute('data-id'), 10), checkbox.checked));
+    });
+    // 查看单条资源转化趋势
+    document.querySelectorAll('.view-metrics-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            const resId = parseInt(e.currentTarget.getAttribute('data-id'), 10);
+            openResourceMetricsModal(resId);
+        });
     });
     // 检测健康
     document.querySelectorAll('.check-health-btn').forEach(btn => {
@@ -710,6 +759,103 @@ async function checkResourceHealth(id, btnEl) {
 }
 
 // 加载资源健康状态汇总统计
+async function loadMetricsOverview() {
+    try {
+        const response = await fetch('/admin/api/metrics/summary?days=7&limit=5');
+        const data = await response.json();
+        if (data.success && data.data) {
+            const m = data.data;
+            if (kpiTotalViews) {
+                const delta = m.today_views_delta > 0 ? ` <span class="text-blue-600 text-xs">(+${m.today_views_delta})</span>` : '';
+                kpiTotalViews.innerHTML = `<span class="font-mono font-semibold text-slate-800">${m.total_views || 0}</span>${delta}`;
+            }
+            if (kpiTotalSaves) {
+                const rate = (m.save_rate !== null && m.save_rate !== undefined) ? ` <span class="text-emerald-600 text-xs">(${m.save_rate}%)</span>` : '';
+                kpiTotalSaves.innerHTML = `<span class="font-mono font-semibold text-emerald-700">${m.total_saves || 0}</span>${rate}`;
+            }
+        }
+    } catch (e) {
+        console.warn('获取分享转化汇总失败:', e);
+    }
+}
+
+async function openResourceMetricsModal(resourceId) {
+    const modalEl = document.getElementById('resourceMetricsModal');
+    const headerEl = document.getElementById('metricsModalHeader');
+    const cardsEl = document.getElementById('metricsModalCards');
+    const tbodyEl = document.getElementById('metricsHistoryTableBody');
+    if (!modalEl || !tbodyEl) return;
+
+    if (headerEl) headerEl.innerHTML = '加载中...';
+    if (cardsEl) cardsEl.innerHTML = '';
+    tbodyEl.innerHTML = '<tr><td colspan="5" class="text-center text-slate-400">正在加载历史采样...</td></tr>';
+
+    if (window.uiModal && typeof window.uiModal.show === 'function') {
+        window.uiModal.show(modalEl);
+    } else if (window.bootstrap && window.bootstrap.Modal) {
+        window.bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    } else {
+        modalEl.classList.add('show');
+        modalEl.style.display = 'block';
+    }
+
+    try {
+        const resp = await fetch(`/admin/api/resources/${resourceId}/metrics?limit=30`);
+        const data = await resp.json();
+        if (!data.success || !data.data) {
+            tbodyEl.innerHTML = `<tr><td colspan="5" class="text-center text-rose-500">${escapeHtml(data.message || '加载失败')}</td></tr>`;
+            return;
+        }
+        const res = data.data.resource || {};
+        const snaps = data.data.snapshots || [];
+
+        if (headerEl) {
+            headerEl.innerHTML = `
+                <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <div>
+                        <span class="font-semibold text-slate-800">${escapeHtml(res.name || '')}</span>
+                        <span class="ml-1.5 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">${escapeHtml(res.cloud_name || '')}</span>
+                    </div>
+                    <span class="text-slate-400">上次同步：${escapeHtml(res.metrics_updated_at || '暂无')}</span>
+                </div>`;
+        }
+        if (cardsEl) {
+            const fmt = (val) => (val !== null && val !== undefined) ? String(val) : '—';
+            const rateStr = (res.save_rate !== null && res.save_rate !== undefined) ? `${res.save_rate}%` : '—';
+            cardsEl.innerHTML = `
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80"><div class="text-xs text-slate-500">累计浏览</div><div class="text-lg font-bold font-mono text-slate-900 mt-0.5">${fmt(res.view_count)}</div></div>
+                <div class="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200/70"><div class="text-xs text-emerald-700">累计转存</div><div class="text-lg font-bold font-mono text-emerald-700 mt-0.5">${fmt(res.save_count)}</div></div>
+                <div class="p-3 rounded-xl bg-blue-50/60 border border-blue-200/70"><div class="text-xs text-blue-700">累计下载</div><div class="text-lg font-bold font-mono text-blue-700 mt-0.5">${fmt(res.download_count)}</div></div>
+                <div class="p-3 rounded-xl bg-indigo-50/60 border border-indigo-200/70"><div class="text-xs text-indigo-700">转存率</div><div class="text-lg font-bold font-mono text-indigo-700 mt-0.5">${rateStr}</div></div>`;
+        }
+        if (snaps.length === 0) {
+            tbodyEl.innerHTML = '<tr><td colspan="5" class="text-center text-slate-400">暂无历史快照，点击顶部「同步转化」即可开始采样记录</td></tr>';
+            return;
+        }
+        let rowsHtml = '';
+        let prev = null;
+        snaps.forEach(s => {
+            const dv = (prev && s.view_count !== null && prev.view_count !== null) ? (s.view_count - prev.view_count) : null;
+            const ds = (prev && s.save_count !== null && prev.save_count !== null) ? (s.save_count - prev.save_count) : null;
+            const deltaParts = [];
+            if (dv !== null && dv > 0) deltaParts.push(`<span class="text-blue-600">+${dv}览</span>`);
+            if (ds !== null && ds > 0) deltaParts.push(`<span class="text-emerald-600">+${ds}存</span>`);
+            const deltaText = deltaParts.length ? deltaParts.join(' / ') : '<span class="text-slate-400">0</span>';
+            rowsHtml += `<tr>
+                <td class="font-mono text-slate-600">${escapeHtml(s.captured_at || '')}</td>
+                <td class="font-mono">${s.view_count ?? '—'}</td>
+                <td class="font-mono text-emerald-700">${s.save_count ?? '—'}</td>
+                <td class="font-mono">${s.download_count ?? '—'}</td>
+                <td class="font-mono">${deltaText}</td>
+            </tr>`;
+            prev = s;
+        });
+        tbodyEl.innerHTML = rowsHtml;
+    } catch (err) {
+        tbodyEl.innerHTML = `<tr><td colspan="5" class="text-center text-rose-500">请求异常: ${escapeHtml(err.message)}</td></tr>`;
+    }
+}
+
 async function loadHealthStats() {
     try {
         const response = await fetch('/admin/api/resources/health-stats');
@@ -1458,6 +1604,35 @@ function initResourcePage() {
     if (lockSelectedBtn) lockSelectedBtn.addEventListener('click', lockSelectedResources);
     if (exportSelectedBtn) exportSelectedBtn.addEventListener('click', exportSelectedResources);
     if (deleteSelectedBtn) deleteSelectedBtn.addEventListener('click', deleteSelectedResources);
+
+    if (syncMetricsBtn) {
+        syncMetricsBtn.addEventListener('click', async function () {
+            if (this.disabled) return;
+            const originalHtml = this.innerHTML;
+            this.disabled = true;
+            this.innerHTML = '<i class="fas fa-spinner fa-spin text-[10px]"></i> 同步中...';
+            try {
+                const resp = await fetch('/admin/api/resources/sync-metrics', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ limit: 200 })
+                });
+                const data = await resp.json();
+                if (data.success) {
+                    const warn = (data.data && data.data.errors && data.data.errors.length) ? `（部分警告: ${data.data.errors[0]}）` : '';
+                    showToast((data.message || '转化数据同步完成') + warn, warn ? 'warning' : 'success');
+                    loadResources();
+                } else {
+                    showToast(data.message || '同步失败', 'danger');
+                }
+            } catch (err) {
+                showToast('同步请求异常: ' + err.message, 'danger');
+            } finally {
+                this.disabled = false;
+                this.innerHTML = originalHtml;
+            }
+        });
+    }
 
     if (auditAllResourcesBtn) {
         auditAllResourcesBtn.addEventListener('click', async function () {

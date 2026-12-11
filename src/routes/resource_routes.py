@@ -178,6 +178,54 @@ def get_resource_health_stats_route():
     return jsonify({"success": True, "data": stats})
 
 
+@resources_bp.route("/admin/api/resources/sync-metrics", methods=["POST"])
+@token_required
+def sync_share_metrics_route():
+    """手动触发各绑定网盘账号的分享转化数据同步（浏览/转存/下载）"""
+    from src.services.share_metrics_service import sync_share_metrics
+
+    payload = request.get_json(silent=True) or {}
+    raw_acc = payload.get("account_id")
+    account_id = int(raw_acc) if raw_acc not in (None, "") else None
+    limit = max(10, min(int(payload.get("limit", 200)), 500))
+    force = bool(payload.get("force", False))
+
+    result = sync_share_metrics(account_id=account_id, limit_per_account=limit, force=force)
+    if result.get("skipped"):
+        return jsonify({"success": True, "message": result.get("message", "同步已节流"), "data": result})
+    msg = (
+        f"同步完成：检查 {result['accounts_checked']} 个账号，"
+        f"抓取 {result['fetched_records']} 条分享，更新 {result['updated_resources']} 条库内资源"
+    )
+    return jsonify({"success": True, "message": msg, "data": result})
+
+
+@resources_bp.route("/admin/api/metrics/summary", methods=["GET"])
+@token_required
+def get_share_metrics_summary_route():
+    """获取全库分享转化总览、增量、分网盘统计与热门资源排行"""
+    from src.services.share_metrics_service import get_metrics_summary
+
+    raw_days = request.args.get("days", default=7, type=int)
+    days = raw_days if raw_days in (1, 7, 30, 90, 180, 0) else 7
+    top_limit = max(1, min(request.args.get("limit", default=10, type=int), 50))
+    data = get_metrics_summary(days=days, top_limit=top_limit)
+    return jsonify({"success": True, "data": data})
+
+
+@resources_bp.route("/admin/api/resources/<int:resource_id>/metrics", methods=["GET"])
+@token_required
+def get_single_resource_metrics_route(resource_id: int):
+    """获取单条资源的实时转化指标与历史快照趋势"""
+    from src.services.share_metrics_service import get_resource_metrics_detail
+
+    limit = max(1, min(request.args.get("limit", default=60, type=int), 200))
+    detail = get_resource_metrics_detail(resource_id, limit=limit)
+    if not detail:
+        return jsonify({"success": False, "message": "资源不存在"}), 404
+    return jsonify({"success": True, "data": detail})
+
+
 # ==================== 用户求片需求后台管理 ====================
 
 @resources_bp.route("/admin/requests")

@@ -30,9 +30,27 @@ CREATE TABLE IF NOT EXISTS resources (
   health_status TEXT DEFAULT 'unknown',
   health_message TEXT DEFAULT NULL,
   checked_at DATETIME DEFAULT NULL,
+  view_count INTEGER DEFAULT NULL,
+  save_count INTEGER DEFAULT NULL,
+  download_count INTEGER DEFAULT NULL,
+  metrics_updated_at DATETIME DEFAULT NULL,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS share_metrics_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  resource_id INTEGER NOT NULL,
+  account_id INTEGER DEFAULT NULL,
+  cloud_name TEXT NOT NULL,
+  view_count INTEGER DEFAULT NULL,
+  save_count INTEGER DEFAULT NULL,
+  download_count INTEGER DEFAULT NULL,
+  captured_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_metrics_res_time ON share_metrics_snapshots(resource_id, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_metrics_captured ON share_metrics_snapshots(captured_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_resources_name ON resources(name);
 CREATE INDEX IF NOT EXISTS idx_resources_health ON resources(health_status);

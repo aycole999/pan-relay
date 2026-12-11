@@ -4,6 +4,7 @@ import os
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from src.services.resource_health_service import scheduled_resource_health_audit_job
+from src.services.share_metrics_service import scheduled_share_metrics_sync_job
 from src.services.storage_cleanup_service import cleanup_all_storage
 from src.services.system_config_service import get_storage_cleanup_config
 from src.services.temp_share_service import cleanup_expired_temp_shares
@@ -121,6 +122,16 @@ def start_scheduler():
         replace_existing=True,
     )
 
+    # 每小时静默同步一次各网盘分享链接的浏览/转存/下载转化数据
+    scheduler.add_job(
+        scheduled_share_metrics_sync_job,
+        trigger="interval",
+        minutes=60,
+        id="sync_share_metrics",
+        max_instances=1,
+        replace_existing=True,
+    )
+
     # 动态载入多网盘账号池凭证保活与续期任务
     from src.services.system_config_service import get_account_keepalive_config
 
@@ -141,7 +152,7 @@ def start_scheduler():
         logger.info("网盘多账号池定时保活未开启，跳过注册")
 
     scheduler.start()
-    logger.info(f"定时任务已启动: 每30分钟清理过期动态分享, {desc}清理存储, 每24小时资源健康巡检, 账号池保活({keepalive_desc})")
+    logger.info(f"定时任务已启动: 每30分钟清理过期动态分享, {desc}清理存储, 每24小时资源健康巡检, 每60分钟同步分享转化数据, 账号池保活({keepalive_desc})")
     _scheduler = scheduler
     return _scheduler
 

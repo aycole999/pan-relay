@@ -298,4 +298,26 @@ def get_dashboard_summary(days: int = 7) -> Dict[str, Any]:
         summary["top_zero_keywords"] = []
         summary["top_hot_keywords"] = []
 
+    # 9. 分享链接转化统计（浏览量、转存量、转化率与热门转化资源）
+    try:
+        from src.services.share_metrics_service import get_metrics_summary
+        summary["share_metrics"] = get_metrics_summary(days=days, top_limit=8)
+    except Exception as e:
+        logger.error(f"仪表盘获取分享转化统计失败: {e}")
+        summary["share_metrics"] = {
+            "days": days,
+            "tracked_count": 0,
+            "total_views": 0,
+            "total_saves": 0,
+            "total_downloads": 0,
+            "save_rate": None,
+            "today_views_delta": 0,
+            "today_saves_delta": 0,
+            "period_views_delta": 0,
+            "period_saves_delta": 0,
+            "last_synced_at": None,
+            "cloud_breakdown": [],
+            "top_resources": [],
+        }
+
     return summary
