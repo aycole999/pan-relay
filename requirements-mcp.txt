@@ -1,0 +1,2 @@
+# 可选：运行 Pan-Relay MCP Server（stdio / Streamable HTTP）所需的依赖
+mcp>=2.0.0,<3.0.0

@@ -1,7 +1,7 @@
 import logging
 from typing import Dict
 
-from src.db.resources import delete_by_file_id, delete_by_share_link
+from src.db.resources import delete_by_file_id, delete_by_share_link, get_resource_by_share_link
 from src.db.temp_shares import (
     create_temp_share_record,
     get_active_temp_share,
@@ -48,6 +48,15 @@ def resolve_view_url(title: str, original_url: str, netdisk_name: str = "") -> D
 
     if resolved_netdisk_name not in get_allowed_dynamic_transfer_netdisks():
         return fallback
+
+    # 若该链接本身已存在于站长自有资源库（resources），直接短路复用，避免重复转存自己的分享
+    own_record = get_resource_by_share_link(original_url)
+    if own_record:
+        return {
+            "url": own_record.get("share_link") or original_url,
+            "mode": "own_resource",
+            "netdisk_name": resolved_netdisk_name,
+        }
 
     active_record = get_active_temp_share(original_url, resolved_netdisk_name)
     if active_record:

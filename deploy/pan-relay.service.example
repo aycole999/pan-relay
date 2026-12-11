@@ -1,0 +1,15 @@
+[Unit]
+Description=Pan-Relay Netdisk Relay & Analytics Service
+After=network.target
+
+[Service]
+WorkingDirectory=/path/to/pan-relay
+EnvironmentFile=/path/to/pan-relay/.env
+ExecStart=/path/to/pan-relay/.venv/bin/gunicorn --bind 127.0.0.1:5004 --workers 1 --threads 6 --timeout 180 app:app
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

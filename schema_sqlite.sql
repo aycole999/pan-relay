@@ -155,3 +155,21 @@ CREATE TABLE IF NOT EXISTS resource_requests (
 CREATE INDEX IF NOT EXISTS idx_res_requests_created ON resource_requests(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_res_requests_status ON resource_requests(status);
 
+CREATE TABLE IF NOT EXISTS api_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  token_prefix TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  scopes TEXT NOT NULL DEFAULT 'search',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  rate_limit_per_min INTEGER NOT NULL DEFAULT 60,
+  expires_at DATETIME DEFAULT NULL,
+  last_used_at DATETIME DEFAULT NULL,
+  usage_count INTEGER NOT NULL DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
+CREATE INDEX IF NOT EXISTS idx_api_tokens_active ON api_tokens(is_active);
+
+

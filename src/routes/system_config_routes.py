@@ -1600,6 +1600,79 @@ def remove_ip_blacklist_api():
     return jsonify({"success": False, "message": "解封 IP 失败"}), 500
 
 
+# ==================== 分级应用令牌管理（REST / CLI / MCP 授权） ====================
+
+@system_config_bp.route("/admin/api/tokens", methods=["GET"])
+@token_required
+def list_api_tokens_route():
+    """列出全部已签发的应用令牌（脱敏）及权限说明。"""
+    from src.db.api_tokens import SCOPE_DESCRIPTIONS, VALID_SCOPES, list_api_tokens
+
+    return jsonify({
+        "success": True,
+        "data": {
+            "tokens": list_api_tokens(),
+            "valid_scopes": list(VALID_SCOPES),
+            "scope_descriptions": SCOPE_DESCRIPTIONS,
+        },
+    })
+
+
+@system_config_bp.route("/admin/api/tokens", methods=["POST"])
+@token_required
+def create_api_token_route():
+    """创建新的分级应用令牌，一次性返回明文 token。"""
+    from src.db.api_tokens import create_api_token
+
+    data = request.get_json(silent=True) or {}
+    name = data.get("name", "")
+    scopes = data.get("scopes") or []
+    rate_limit = data.get("rate_limit_per_min", 60)
+    expires_in_days = data.get("expires_in_days")
+
+    try:
+        created = create_api_token(
+            name=name,
+            scopes=scopes,
+            rate_limit_per_min=rate_limit,
+            expires_in_days=expires_in_days,
+        )
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+
+    if not created:
+        return jsonify({"success": False, "message": "创建应用令牌失败"}), 500
+    return jsonify({"success": True, "message": "应用令牌创建成功，请立即复制保存（仅显示一次）", "data": created}), 201
+
+
+@system_config_bp.route("/admin/api/tokens/<int:token_id>", methods=["PATCH", "PUT"])
+@token_required
+def toggle_api_token_route(token_id: int):
+    """启用或停用指定应用令牌。"""
+    from src.db.api_tokens import update_api_token_status
+
+    data = request.get_json(silent=True) or {}
+    if "is_active" not in data:
+        return jsonify({"success": False, "message": "缺少 is_active 参数"}), 400
+    ok = update_api_token_status(token_id, bool(data.get("is_active")))
+    if not ok:
+        return jsonify({"success": False, "message": "令牌不存在或更新失败"}), 404
+    return jsonify({"success": True, "message": "令牌状态已更新"})
+
+
+@system_config_bp.route("/admin/api/tokens/<int:token_id>", methods=["DELETE"])
+@token_required
+def delete_api_token_route(token_id: int):
+    """永久吊销并删除指定应用令牌。"""
+    from src.db.api_tokens import delete_api_token
+
+    ok = delete_api_token(token_id)
+    if not ok:
+        return jsonify({"success": False, "message": "令牌不存在或删除失败"}), 404
+    return jsonify({"success": True, "message": "令牌已吊销并删除"})
+
+
+
 
 
 

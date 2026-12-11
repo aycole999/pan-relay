@@ -179,11 +179,35 @@ class TestDbMigrations(unittest.TestCase):
         self.assertEqual(self._version(), 1)
         self.assertEqual(self._accounts(), [], "失败的 v2 迁移写入的数据应被回滚")
 
-        # 2) 验证最新迁移（当前为 v3）失败时，表结构变更同样会完整回滚且阻塞启动
+        # 2) 验证 v3 迁移失败时，新增字段变更会完整回滚且阻塞启动
+        patched_v3 = []
+        for version, desc, fn in original:
+            if version == 3:
+                def broken_v3(conn, _fn=fn):
+                    _fn(conn)
+                    raise RuntimeError("模拟 v3 迁移失败")
+                patched_v3.append((version, desc, broken_v3))
+            else:
+                patched_v3.append((version, desc, fn))
+
+        with patch.object(migrations, "MIGRATIONS", patched_v3):
+            with self.assertRaises(RuntimeError):
+                self._init()
+
+        self.assertEqual(self._version(), 2)
+        self.assertEqual(len(self._accounts()), 2)
+        cols = {row[1] for row in self._query("PRAGMA table_info(resources);")}
+        self.assertNotIn("view_count", cols, "失败的 v3 迁移新增字段应被回滚")
+
+        # 3) 验证最新迁移（当前为 v4）失败时，事务内写入也会完整回滚且版本号停留在前一步
         last_version, desc, last_fn = original[-1]
 
         def broken_last(conn):
             last_fn(conn)
+            conn.execute(
+                "INSERT INTO api_tokens (name, token_prefix, token_hash, scopes) VALUES (?, ?, ?, ?)",
+                ("rollback_probe", "pr_probe", "0" * 64, "search"),
+            )
             raise RuntimeError("模拟最新迁移失败")
 
         with patch.object(migrations, "MIGRATIONS", original[:-1] + [(last_version, desc, broken_last)]):
@@ -191,16 +215,17 @@ class TestDbMigrations(unittest.TestCase):
                 self._init()
 
         self.assertEqual(self._version(), last_version - 1)
-        self.assertEqual(len(self._accounts()), 2)
-        cols = {row[1] for row in self._query("PRAGMA table_info(resources);")}
-        self.assertNotIn("view_count", cols, "失败的 v3 迁移新增字段应被回滚")
+        probe_cnt = self._query("SELECT COUNT(*) FROM api_tokens WHERE name = 'rollback_probe'")[0][0]
+        self.assertEqual(probe_cnt, 0, "失败的最新迁移事务内写入应被完整回滚")
 
-        # 3) 修复后重启可以继续平滑升级到最新版本
+        # 4) 修复后重启可以继续平滑升级到最新版本
         self._init()
         self.assertEqual(self._version(), migrations.LATEST_VERSION)
         self.assertEqual(len(self._accounts()), 2)
         cols_after = {row[1] for row in self._query("PRAGMA table_info(resources);")}
         self.assertIn("view_count", cols_after)
+        tables_after = {row[0] for row in self._query("SELECT name FROM sqlite_master WHERE type='table';")}
+        self.assertIn("api_tokens", tables_after)
 
     def test_backup_pruning_keeps_latest_n(self):
         self._make_legacy_db()

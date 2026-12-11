@@ -215,7 +215,12 @@ def update_share_link(
 
 
 def list_resources(
-    page: int = 1, page_size: int = 10, search: str = "", sort_by: str = "id", order: str = "desc"
+    page: int = 1,
+    page_size: int = 10,
+    search: str = "",
+    sort_by: str = "id",
+    order: str = "desc",
+    cloud_name: str = "",
 ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
     """
     后台列表分页查询 resources（供 resource_service 调用）。
@@ -234,6 +239,9 @@ def list_resources(
         if search:
             where_clause += " AND name LIKE ?"
             params.append(f"%{search}%")
+        if cloud_name:
+            where_clause += " AND cloud_name = ?"
+            params.append(cloud_name)
 
         count_sql = f"SELECT COUNT(*) AS total FROM resources{where_clause}"
         cursor.execute(count_sql, params)

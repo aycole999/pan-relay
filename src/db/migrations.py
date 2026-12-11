@@ -156,12 +156,36 @@ def ensure_share_metrics_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_metrics_captured ON share_metrics_snapshots(captured_at DESC);")
 
 
+def ensure_api_tokens_schema(conn: sqlite3.Connection) -> None:
+    """
+    v4：新增分级应用令牌表 api_tokens，供 REST API、CLI 与 MCP 按权限范围鉴权。
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS api_tokens (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          token_prefix TEXT NOT NULL,
+          token_hash TEXT NOT NULL UNIQUE,
+          scopes TEXT NOT NULL DEFAULT 'search',
+          is_active INTEGER NOT NULL DEFAULT 1,
+          rate_limit_per_min INTEGER NOT NULL DEFAULT 60,
+          expires_at DATETIME DEFAULT NULL,
+          last_used_at DATETIME DEFAULT NULL,
+          usage_count INTEGER NOT NULL DEFAULT 0,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_api_tokens_active ON api_tokens(is_active);")
+
+
 MigrationFn = Callable[[sqlite3.Connection], None]
 
 MIGRATIONS: List[Tuple[int, str, MigrationFn]] = [
     (1, "基线：补齐历史字段与求片工单表", ensure_legacy_columns),
     (2, "旧版 cookie_config 凭据导入账号池", migrate_cookie_config_to_accounts),
     (3, "补齐分享转化统计字段与历史快照表", ensure_share_metrics_schema),
+    (4, "新增分级应用令牌表 api_tokens", ensure_api_tokens_schema),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

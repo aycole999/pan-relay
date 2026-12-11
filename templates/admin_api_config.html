@@ -210,6 +210,124 @@
         </div>
     </section>
 
+    <!-- 4. Agent / 应用分级令牌管理（REST / CLI / MCP 授权） -->
+    <section id="apiTokensPanel" class="admin-panel transition-all duration-200">
+        <div class="admin-panel-header">
+            <div class="admin-panel-title-area">
+                <h2 class="admin-panel-title">
+                    <i class="fas fa-user-shield text-indigo-600"></i> Agent / 应用分级令牌（CLI &amp; MCP 授权）
+                </h2>
+                <p class="text-xs text-slate-500 mt-0.5">按人或按客户端签发独立令牌，精细控制搜索、转存、转化统计与站长管理权限，支持随时单独停用或吊销</p>
+            </div>
+        </div>
+        <div class="admin-panel-body space-y-5">
+            <!-- 创建新令牌表单 -->
+            <div class="p-4 rounded-xl bg-slate-50/90 border border-slate-200/80 space-y-3">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-700 mb-1" for="newTokenName">令牌名称 / 用途</label>
+                        <input type="text" id="newTokenName" class="form-control form-control-sm text-xs"
+                            placeholder="例如：我的本机 CLI / 张三只读搜索" maxlength="100">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-700 mb-1" for="newTokenRateLimit">每分钟限流（0 为不限）</label>
+                        <input type="number" id="newTokenRateLimit" class="form-control form-control-sm text-xs font-mono"
+                            value="60" min="0" max="10000">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-700 mb-1" for="newTokenExpireDays">有效天数（留空永不过期）</label>
+                        <input type="number" id="newTokenExpireDays" class="form-control form-control-sm text-xs font-mono"
+                            placeholder="留空永不过期" min="1" max="3650">
+                    </div>
+                </div>
+                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-1">
+                    <div class="flex flex-wrap items-center gap-3 text-xs">
+                        <span class="font-semibold text-slate-700">权限范围：</span>
+                        <label class="inline-flex items-center gap-1.5 cursor-pointer text-slate-700">
+                            <input type="checkbox" class="token-scope-cb" value="search" checked>
+                            <span><code class="font-mono text-indigo-600">search</code> 搜索/验链</span>
+                        </label>
+                        <label class="inline-flex items-center gap-1.5 cursor-pointer text-slate-700">
+                            <input type="checkbox" class="token-scope-cb" value="transfer">
+                            <span><code class="font-mono text-emerald-600">transfer</code> 动态转存</span>
+                        </label>
+                        <label class="inline-flex items-center gap-1.5 cursor-pointer text-slate-700">
+                            <input type="checkbox" class="token-scope-cb" value="metrics">
+                            <span><code class="font-mono text-sky-600">metrics</code> 资源/转化统计</span>
+                        </label>
+                        <label class="inline-flex items-center gap-1.5 cursor-pointer text-slate-700">
+                            <input type="checkbox" class="token-scope-cb" value="admin">
+                            <span><code class="font-mono text-amber-600">admin</code> 站长全权</span>
+                        </label>
+                    </div>
+                    <button type="button" id="createApiTokenBtn" onclick="createScopedApiToken()"
+                        class="btn btn-primary btn-sm flex items-center gap-1.5 flex-shrink-0">
+                        <i class="fas fa-plus text-[10px]"></i>
+                        <span>签发令牌</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- 一次性明文展示区（仅新建后显示） -->
+            <div id="createdTokenBanner" class="hidden p-4 rounded-xl bg-amber-50 border border-amber-300 space-y-2.5">
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-bold text-amber-900">
+                        <i class="fas fa-triangle-exclamation text-amber-600 me-1"></i>
+                        新令牌已签发，请立即复制保存（页面关闭后将无法再次查看明文）
+                    </span>
+                    <button type="button" class="text-xs text-amber-700 hover:text-amber-900"
+                        onclick="document.getElementById('createdTokenBanner').classList.add('hidden')">关闭提示</button>
+                </div>
+                <div class="flex items-center gap-2">
+                    <input type="text" id="createdTokenValue" readonly
+                        class="form-control form-control-sm font-mono text-xs bg-white select-all">
+                    <button type="button" class="btn btn-outline-secondary btn-sm flex-shrink-0"
+                        onclick="copyCreatedTokenText('createdTokenValue')">复制令牌</button>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                    <div class="bg-white/90 rounded-lg border border-amber-200 p-2.5">
+                        <div class="flex items-center justify-between mb-1">
+                            <span class="text-[11px] font-semibold text-slate-700">CLI 快速接入</span>
+                            <button type="button" class="text-[11px] text-indigo-600 hover:underline"
+                                onclick="copyCreatedTokenText('createdTokenCliSnippet')">复制</button>
+                        </div>
+                        <textarea id="createdTokenCliSnippet" readonly rows="2"
+                            class="w-full text-[11px] font-mono text-slate-700 bg-transparent border-0 resize-none focus:outline-none"></textarea>
+                    </div>
+                    <div class="bg-white/90 rounded-lg border border-amber-200 p-2.5">
+                        <div class="flex items-center justify-between mb-1">
+                            <span class="text-[11px] font-semibold text-slate-700">远程 MCP Header</span>
+                            <button type="button" class="text-[11px] text-indigo-600 hover:underline"
+                                onclick="copyCreatedTokenText('createdTokenMcpSnippet')">复制</button>
+                        </div>
+                        <textarea id="createdTokenMcpSnippet" readonly rows="2"
+                            class="w-full text-[11px] font-mono text-slate-700 bg-transparent border-0 resize-none focus:outline-none"></textarea>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 已签发令牌列表 -->
+            <div class="overflow-x-auto rounded-xl border border-slate-200/80">
+                <table class="w-full text-left text-xs">
+                    <thead class="bg-slate-50 text-slate-500 border-b border-slate-200/80">
+                        <tr>
+                            <th class="px-3.5 py-2.5 font-semibold">名称 / 前缀</th>
+                            <th class="px-3.5 py-2.5 font-semibold">权限范围</th>
+                            <th class="px-3.5 py-2.5 font-semibold">频控 / 有效期</th>
+                            <th class="px-3.5 py-2.5 font-semibold">调用统计</th>
+                            <th class="px-3.5 py-2.5 font-semibold text-right">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="apiTokensTableBody" class="divide-y divide-slate-100 bg-white">
+                        <tr>
+                            <td colspan="5" class="px-3.5 py-6 text-center text-slate-400">正在加载应用令牌...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
 </div>
 
 <!-- TAB 2: 开发者 API 指南 -->
@@ -1270,5 +1388,176 @@ console.log("转存结果 (422 为死链拦截):", transferData);`
             outputEl.textContent = `// 请求发生异常: ${err.message}`;
         }
     }
+
+    // ==================== 分级应用令牌管理交互 ====================
+    function escapeTokenHtml(str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function renderTokenScopeBadges(scopes) {
+        const colors = {
+            search: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+            transfer: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+            metrics: 'bg-sky-50 text-sky-700 border-sky-200',
+            admin: 'bg-amber-50 text-amber-800 border-amber-200',
+        };
+        return (scopes || []).map(s => {
+            const cls = colors[s] || 'bg-slate-100 text-slate-700 border-slate-200';
+            return `<span class="inline-block px-1.5 py-0.5 rounded border font-mono text-[11px] me-1 ${cls}">${escapeTokenHtml(s)}</span>`;
+        }).join('');
+    }
+
+    async function loadApiTokensList() {
+        const tbody = document.getElementById('apiTokensTableBody');
+        if (!tbody) return;
+        try {
+            const res = await fetch('/admin/api/tokens');
+            const payload = await res.json();
+            if (!res.ok || !payload.success) {
+                tbody.innerHTML = `<tr><td colspan="5" class="px-3.5 py-5 text-center text-rose-500">加载失败</td></tr>`;
+                return;
+            }
+            const tokens = (payload.data && payload.data.tokens) || [];
+            if (!tokens.length) {
+                tbody.innerHTML = `<tr><td colspan="5" class="px-3.5 py-6 text-center text-slate-400">暂无已签发令牌，上方可创建供 CLI / MCP / 外部应用使用</td></tr>`;
+                return;
+            }
+            tbody.innerHTML = tokens.map(t => {
+                const statusBadge = t.is_expired
+                    ? '<span class="px-1.5 py-0.5 rounded bg-rose-50 text-rose-600 border border-rose-200 text-[10px]">已过期</span>'
+                    : (t.is_active
+                        ? '<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">启用</span>'
+                        : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200 text-[10px]">已停用</span>');
+                const rateText = t.rate_limit_per_min > 0 ? `${t.rate_limit_per_min} 次/分` : '不限频';
+                const expText = t.expires_at ? `至 ${escapeTokenHtml(t.expires_at)}` : '永不过期';
+                const lastText = t.last_used_at ? `最近: ${escapeTokenHtml(t.last_used_at)}` : '尚未使用';
+                const toggleLabel = t.is_active ? '停用' : '启用';
+                const nextActive = t.is_active ? 'false' : 'true';
+                return `
+                    <tr class="hover:bg-slate-50/70">
+                        <td class="px-3.5 py-2.5">
+                            <div class="flex items-center gap-1.5">
+                                <span class="font-semibold text-slate-800">${escapeTokenHtml(t.name)}</span>
+                                ${statusBadge}
+                            </div>
+                            <div class="font-mono text-[11px] text-slate-400 mt-0.5">${escapeTokenHtml(t.token_prefix)}</div>
+                        </td>
+                        <td class="px-3.5 py-2.5">${renderTokenScopeBadges(t.scopes)}</td>
+                        <td class="px-3.5 py-2.5 text-slate-600">
+                            <div>${rateText}</div>
+                            <div class="text-[11px] text-slate-400">${expText}</div>
+                        </td>
+                        <td class="px-3.5 py-2.5 text-slate-600">
+                            <div>${t.usage_count || 0} 次</div>
+                            <div class="text-[11px] text-slate-400">${lastText}</div>
+                        </td>
+                        <td class="px-3.5 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                            <button type="button" class="btn btn-outline-secondary btn-sm py-0.5 px-2 text-[11px]"
+                                onclick="toggleApiToken(${t.id}, ${nextActive})">${toggleLabel}</button>
+                            <button type="button" class="btn btn-outline-danger btn-sm py-0.5 px-2 text-[11px]"
+                                onclick="revokeApiToken(${t.id}, '${escapeTokenHtml(t.name)}')">吊销</button>
+                        </td>
+                    </tr>`;
+            }).join('');
+        } catch (err) {
+            tbody.innerHTML = `<tr><td colspan="5" class="px-3.5 py-5 text-center text-rose-500">请求异常: ${escapeTokenHtml(err.message)}</td></tr>`;
+        }
+    }
+
+    async function createScopedApiToken() {
+        const nameInput = document.getElementById('newTokenName');
+        const rateInput = document.getElementById('newTokenRateLimit');
+        const expInput = document.getElementById('newTokenExpireDays');
+        const scopes = Array.from(document.querySelectorAll('.token-scope-cb:checked')).map(el => el.value);
+        const name = (nameInput.value || '').trim();
+        if (!name) {
+            alert('请填写令牌名称');
+            nameInput.focus();
+            return;
+        }
+        if (!scopes.length) {
+            alert('请至少勾选一个权限范围');
+            return;
+        }
+        const btn = document.getElementById('createApiTokenBtn');
+        btn.disabled = true;
+        try {
+            const res = await fetch('/admin/api/tokens', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    name,
+                    scopes,
+                    rate_limit_per_min: parseInt(rateInput.value || '60', 10),
+                    expires_in_days: expInput.value ? parseInt(expInput.value, 10) : null,
+                }),
+            });
+            const payload = await res.json();
+            if (!res.ok || !payload.success) {
+                alert(payload.message || '创建失败');
+                return;
+            }
+            const rawToken = payload.data.token;
+            const origin = window.location.origin;
+            document.getElementById('createdTokenValue').value = rawToken;
+            document.getElementById('createdTokenCliSnippet').value =
+                `panrelay auth login --url ${origin} --token ${rawToken}`;
+            document.getElementById('createdTokenMcpSnippet').value =
+                `"headers": { "Authorization": "Bearer ${rawToken}" }`;
+            document.getElementById('createdTokenBanner').classList.remove('hidden');
+            nameInput.value = '';
+            expInput.value = '';
+            loadApiTokensList();
+        } catch (err) {
+            alert('创建异常: ' + err.message);
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    function copyCreatedTokenText(elId) {
+        const el = document.getElementById(elId);
+        if (!el || !el.value) return;
+        navigator.clipboard.writeText(el.value).catch(() => {
+            el.select();
+            document.execCommand('copy');
+        });
+    }
+
+    async function toggleApiToken(id, nextActive) {
+        const res = await fetch(`/admin/api/tokens/${id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ is_active: nextActive }),
+        });
+        if (res.ok) {
+            loadApiTokensList();
+        } else {
+            const data = await res.json().catch(() => ({}));
+            alert(data.message || '操作失败');
+        }
+    }
+
+    async function revokeApiToken(id, name) {
+        if (!confirm(`确定永久吊销令牌「${name}」吗？吊销后使用该令牌的 CLI / MCP / 应用将立即失效。`)) {
+            return;
+        }
+        const res = await fetch(`/admin/api/tokens/${id}`, { method: 'DELETE' });
+        if (res.ok) {
+            loadApiTokensList();
+        } else {
+            const data = await res.json().catch(() => ({}));
+            alert(data.message || '吊销失败');
+        }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        loadApiTokensList();
+    });
 </script>
 {% endblock %}

@@ -6,10 +6,10 @@ import logging
 import time
 from collections import defaultdict, deque
 from threading import Lock
-from typing import Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 from urllib.parse import urlparse
 
-from flask import current_app, has_app_context, request
+from flask import current_app, g, has_app_context, request
 
 from src.services.log_service import get_current_client_ip
 from src.services.system_config_service import get_security_config, get_transfer_api_key
@@ -35,6 +35,8 @@ _link_check_req_records: Dict[str, deque] = defaultdict(deque)
 _link_check_item_records: Dict[str, deque] = defaultdict(deque)
 _active_link_checks: Dict[str, int] = defaultdict(int)
 _link_check_lock = Lock()
+_token_rate_records: Dict[int, deque] = defaultdict(deque)
+_token_rate_lock = Lock()
 
 # 前台短期签名令牌与动态转存限流配置
 FRONTEND_TOKEN_TTL_SECONDS = 1800
@@ -80,6 +82,12 @@ def check_request_security() -> Tuple[bool, str, int]:
     # 在单元测试模式下，避免频繁的 API 测试触发 429 导致不相干单元测试失败
     if has_app_context() and current_app.config.get("TESTING") and not current_app.config.get("ENABLE_SECURITY_RATE_LIMIT_IN_TESTS"):
         return True, "", 200
+
+    # 已通过管理员登录态或分级应用令牌认证的请求，遵循各自令牌独立的每分钟限流策略，不受匿名公开搜索 5 次/分限制误伤
+    if has_app_context():
+        cached_auth = getattr(g, "_pan_relay_auth", None)
+        if cached_auth and cached_auth.get("authenticated") and cached_auth.get("auth_type") in ("admin_cookie", "api_token"):
+            return True, "", 200
 
     # 2. 单 IP 并发数限制
     max_concurrent = config.get("max_concurrent_searches", 1)
@@ -154,18 +162,181 @@ def extract_request_api_key(data: Optional[dict] = None) -> str:
     return str(req_key or "").strip()
 
 
-def verify_api_key_if_configured(data: Optional[dict] = None) -> Tuple[bool, str, int]:
-    """
-    若后台配置了 API Key（transfer_api_key），则要求请求提供匹配的密钥或管理员登录态。
-    """
-    expected_api_key = get_transfer_api_key()
-    if not expected_api_key:
+def _check_token_rate_limit(token_id: int, limit_per_min: int) -> Tuple[bool, str, int]:
+    """按单个应用令牌的每分钟上限执行滑动窗口频控。"""
+    if not limit_per_min or limit_per_min <= 0:
         return True, "", 200
+    now = time.time()
+    with _token_rate_lock:
+        records = _token_rate_records[int(token_id)]
+        while records and records[0] <= now - 60:
+            records.popleft()
+        if len(records) >= limit_per_min:
+            return False, f"当前令牌触发频率限制（每分钟上限 {limit_per_min} 次）", 429
+        records.append(now)
+    return True, "", 200
+
+
+def resolve_request_auth(data: Optional[dict] = None, record_usage: bool = False) -> Dict[str, Any]:
+    """
+    统一解析当前请求的身份与权限范围：
+    1. 有效管理员 Cookie JWT -> 拥有全部 scope
+    2. 分级应用令牌（api_tokens 表）-> 校验激活、有效期与单令牌频控
+    3. 兼容旧版单一 transfer_api_key -> 授予 search/transfer/metrics（不含 admin）
+    """
+    if has_app_context():
+        cached = getattr(g, "_pan_relay_auth", None)
+        if cached is not None:
+            return cached
+
+    def _cache(result: Dict[str, Any]) -> Dict[str, Any]:
+        if has_app_context():
+            g._pan_relay_auth = result
+        return result
+
     if has_valid_admin_token():
-        return True, "", 200
+        return _cache({
+            "authenticated": True,
+            "provided": True,
+            "auth_type": "admin_cookie",
+            "name": "admin",
+            "token_id": None,
+            "token_prefix": None,
+            "scopes": ["search", "transfer", "metrics", "admin"],
+            "status": 200,
+            "error": "",
+        })
+
     req_key = extract_request_api_key(data)
-    if not req_key or not hmac.compare_digest(req_key, expected_api_key):
+    if not req_key:
+        return _cache({
+            "authenticated": False,
+            "provided": False,
+            "auth_type": None,
+            "name": None,
+            "token_id": None,
+            "token_prefix": None,
+            "scopes": [],
+            "status": 401,
+            "error": "缺少访问授权令牌（请通过 Authorization: Bearer <token> 或 X-API-Key 传入）",
+        })
+
+    from src.db.api_tokens import get_token_by_raw, record_token_usage
+
+    token_row = get_token_by_raw(req_key)
+    if token_row is not None:
+        if not token_row.get("is_active"):
+            return _cache({
+                "authenticated": False,
+                "provided": True,
+                "auth_type": "api_token",
+                "name": token_row.get("name"),
+                "token_id": token_row.get("id"),
+                "token_prefix": token_row.get("token_prefix"),
+                "scopes": [],
+                "status": 401,
+                "error": "该应用令牌已被停用",
+            })
+        if token_row.get("is_expired"):
+            return _cache({
+                "authenticated": False,
+                "provided": True,
+                "auth_type": "api_token",
+                "name": token_row.get("name"),
+                "token_id": token_row.get("id"),
+                "token_prefix": token_row.get("token_prefix"),
+                "scopes": [],
+                "status": 401,
+                "error": "该应用令牌已过期",
+            })
+        rate_ok, rate_msg, rate_status = _check_token_rate_limit(
+            int(token_row["id"]), int(token_row.get("rate_limit_per_min") or 0)
+        )
+        if not rate_ok:
+            return _cache({
+                "authenticated": False,
+                "provided": True,
+                "auth_type": "api_token",
+                "name": token_row.get("name"),
+                "token_id": token_row.get("id"),
+                "token_prefix": token_row.get("token_prefix"),
+                "scopes": [],
+                "status": rate_status,
+                "error": rate_msg,
+            })
+        if record_usage:
+            record_token_usage(int(token_row["id"]))
+        scopes = list(token_row.get("scopes") or [])
+        if "admin" in scopes:
+            scopes = ["search", "transfer", "metrics", "admin"]
+        return _cache({
+            "authenticated": True,
+            "provided": True,
+            "auth_type": "api_token",
+            "name": token_row.get("name"),
+            "token_id": token_row.get("id"),
+            "token_prefix": token_row.get("token_prefix"),
+            "scopes": scopes,
+            "status": 200,
+            "error": "",
+        })
+
+    expected_api_key = get_transfer_api_key()
+    if expected_api_key and hmac.compare_digest(req_key, expected_api_key):
+        return _cache({
+            "authenticated": True,
+            "provided": True,
+            "auth_type": "legacy_api_key",
+            "name": "transfer_api_key",
+            "token_id": None,
+            "token_prefix": None,
+            "scopes": ["search", "transfer", "metrics"],
+            "status": 200,
+            "error": "",
+        })
+
+    return _cache({
+        "authenticated": False,
+        "provided": True,
+        "auth_type": None,
+        "name": None,
+        "token_id": None,
+        "token_prefix": None,
+        "scopes": [],
+        "status": 401,
+        "error": "API Key 或应用令牌无效，缺乏有效授权",
+    })
+
+
+def verify_api_key_if_configured(
+    data: Optional[dict] = None,
+    required_scope: Optional[str] = None,
+    require_auth: bool = False,
+) -> Tuple[bool, str, int]:
+    """
+    校验 API 访问授权（向后兼容旧版 transfer_api_key，并支持分级 api_tokens 与 Scope 检查）：
+    - require_auth=True 时必须携带有效管理员登录态或分级令牌；
+    - 一旦请求携带了令牌/API Key，必校验其有效性及 required_scope；
+    - 当后台配置了全局 transfer_api_key 且未传令牌时，按原策略拦截返回 401。
+    """
+    auth = resolve_request_auth(data=data, record_usage=True)
+    if auth["authenticated"]:
+        if required_scope and required_scope not in auth["scopes"]:
+            return False, f"当前授权令牌缺少 '{required_scope}' 权限", 403
+        return True, "", 200
+
+    # 调用方显式携带了凭证但校验失败/被停用/过期/限流，直接返回对应错误
+    if auth["provided"]:
+        return False, auth["error"], auth["status"]
+
+    # 强制认证端点（如 admin 接口、auth/me）绝不允许匿名访问
+    if require_auth:
+        return False, auth["error"], 401
+
+    # 兼容既有行为：若后台设置了全局 transfer_api_key，未提供凭证时拒绝
+    if get_transfer_api_key():
         return False, "API Key 校验失败，缺乏调用的有效授权", 401
+
     return True, "", 200
 
 
@@ -187,11 +358,9 @@ def verify_same_origin_request() -> Tuple[bool, str, int]:
     if has_valid_admin_token():
         return True, "", 200
 
-    expected_api_key = get_transfer_api_key()
-    if expected_api_key:
-        req_key = extract_request_api_key(request.get_json(silent=True))
-        if req_key and hmac.compare_digest(req_key, expected_api_key):
-            return True, "", 200
+    auth = resolve_request_auth(data=request.get_json(silent=True), record_usage=False)
+    if auth["authenticated"]:
+        return True, "", 200
 
     sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
     if sec_fetch_site and sec_fetch_site not in ("same-origin", "same-site"):
@@ -303,11 +472,9 @@ def verify_frontend_token() -> Tuple[bool, str, int]:
     if has_valid_admin_token():
         return True, "", 200
 
-    expected_api_key = get_transfer_api_key()
-    if expected_api_key:
-        req_key = extract_request_api_key(request.get_json(silent=True))
-        if req_key and hmac.compare_digest(req_key, expected_api_key):
-            return True, "", 200
+    auth = resolve_request_auth(data=request.get_json(silent=True), record_usage=False)
+    if auth["authenticated"]:
+        return True, "", 200
 
     raw_token = (
         request.headers.get("X-Frontend-Token")

@@ -12,9 +12,23 @@ from src.pan_operator import create_share, del_share
 logger = logging.getLogger(__name__)
 
 
-def list_resources(page: int = 1, page_size: int = 10, search: str = "", sort_by: str = "id", order: str = "desc"):
-    """获取资源列表，支持分页、搜索与排序"""
-    return db_list_resources(page=page, page_size=page_size, search=search, sort_by=sort_by, order=order)
+def list_resources(
+    page: int = 1,
+    page_size: int = 10,
+    search: str = "",
+    sort_by: str = "id",
+    order: str = "desc",
+    cloud_name: str = "",
+):
+    """获取资源列表，支持分页、搜索、网盘筛选与排序"""
+    return db_list_resources(
+        page=page,
+        page_size=page_size,
+        search=search,
+        sort_by=sort_by or "id",
+        order=order or "desc",
+        cloud_name=cloud_name,
+    )
 
 
 def get_resource_detail(resource_id: int):

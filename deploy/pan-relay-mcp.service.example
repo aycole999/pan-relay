@@ -1,0 +1,15 @@
+[Unit]
+Description=Pan-Relay Remote MCP Server (Streamable HTTP, per-request token auth)
+After=network.target pan-relay.service
+
+[Service]
+WorkingDirectory=/path/to/pan-relay
+Environment=PAN_RELAY_URL=http://127.0.0.1:5004
+ExecStart=/path/to/pan-relay/.venv/bin/python /path/to/pan-relay/panrelay_mcp.py --transport streamable-http --host 127.0.0.1 --port 5005 --path /mcp
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

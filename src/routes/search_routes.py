@@ -296,7 +296,7 @@ def create_share_route():
                 duration_ms=duration_ms,
                 result_count=1,
             )
-            return jsonify({"message": "分享创建成功", "success": True}), 200
+            return jsonify({"message": "分享创建成功", "success": True, "data": result}), 200
         else:
             logger.warning(f"分享创建失败: {share_data.get('title')}")
             record_log(

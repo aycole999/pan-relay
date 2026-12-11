@@ -33,6 +33,7 @@ from src.services.security_service import (
     check_request_security,
     check_link_check_security,
     check_view_link_security,
+    resolve_request_auth,
     verify_api_key_if_configured,
     IPConcurrencyGuard,
     LinkCheckConcurrencyGuard,
@@ -63,12 +64,16 @@ def api_status():
         "api_mode": mode_config,
         "endpoints": {
             "status": "/api/v1/status",
+            "auth_me": "/api/v1/auth/me",
             "search": "/api/v1/search",
             "search_stream": "/api/v1/search/stream",
             "transfer": "/api/v1/transfer",
+            "save": "/api/v1/save",
             "link_check": "/api/v1/link/check",
             "resources": "/api/v1/resources",
             "metrics": "/api/v1/metrics",
+            "metrics_sync": "/api/v1/metrics/sync",
+            "accounts": "/api/v1/accounts",
             "docs": "/api/v1/docs",
         },
     })
@@ -124,6 +129,14 @@ def api_search():
             error_message="公开聚合查询接口已被关闭",
         )
         return jsonify({"success": False, "message": "公开聚合查询接口已被关闭"}), 403
+
+    # 若调用方携带了应用令牌/API Key，必须校验其有效性并确认具备 search 权限
+    search_auth = resolve_request_auth(record_usage=True)
+    if search_auth["provided"]:
+        if not search_auth["authenticated"]:
+            return jsonify({"success": False, "message": search_auth["error"]}), search_auth["status"]
+        if "search" not in search_auth["scopes"]:
+            return jsonify({"success": False, "message": "当前授权令牌缺少 'search' 权限"}), 403
 
     opts = _resolve_search_api_options(request)
     keyword = (opts["keyword"] or "").strip()
@@ -230,6 +243,13 @@ def api_search_stream():
     if not is_public_search_api_enabled():
         return jsonify({"success": False, "message": "公开聚合查询接口已被关闭"}), 403
 
+    stream_auth = resolve_request_auth(record_usage=True)
+    if stream_auth["provided"]:
+        if not stream_auth["authenticated"]:
+            return jsonify({"success": False, "message": stream_auth["error"]}), stream_auth["status"]
+        if "search" not in stream_auth["scopes"]:
+            return jsonify({"success": False, "message": "当前授权令牌缺少 'search' 权限"}), 403
+
     opts = _resolve_search_api_options(request)
     keyword = (opts["keyword"] or "").strip()
     limit = opts["limit"]
@@ -299,8 +319,8 @@ def api_transfer():
         )
         return jsonify({"success": False, "message": sec_msg}), sec_status
 
-    # API Key 恒定时间校验
-    auth_ok, auth_msg, auth_status = verify_api_key_if_configured(data)
+    # API Key / 分级令牌权限校验
+    auth_ok, auth_msg, auth_status = verify_api_key_if_configured(data, required_scope="transfer")
     if not auth_ok:
         record_log(
             log_type="api",
@@ -412,7 +432,7 @@ def api_link_check():
 
     data = request.get_json(silent=True) or {}
 
-    auth_ok, auth_err, auth_status = verify_api_key_if_configured(data)
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(data, required_scope="search")
     if not auth_ok:
         record_log(
             log_type="api",
@@ -501,7 +521,7 @@ def api_list_resources():
     if not is_public_search_api_enabled():
         return jsonify({"success": False, "message": "公开 API 接口当前已关闭"}), 403
 
-    auth_ok, auth_err, auth_status = verify_api_key_if_configured()
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(required_scope="metrics")
     if not auth_ok:
         return jsonify({"success": False, "message": auth_err}), auth_status
 
@@ -512,8 +532,18 @@ def api_list_resources():
     page = request.args.get("page", 1, type=int)
     page_size = request.args.get("page_size", 10, type=int)
     search = request.args.get("search", "", type=str)
+    cloud_name = request.args.get("cloud_name", "", type=str)
+    sort_by = request.args.get("sort_by", "id", type=str) or "id"
+    order = request.args.get("order", "desc", type=str) or "desc"
 
-    success, message, data = list_resources(page=page, page_size=page_size, search=search)
+    success, message, data = list_resources(
+        page=page,
+        page_size=page_size,
+        search=search,
+        cloud_name=cloud_name,
+        sort_by=sort_by,
+        order=order,
+    )
     if not success:
         return jsonify({"success": False, "message": message}), 500
     return jsonify({"success": True, "data": data})
@@ -522,12 +552,12 @@ def api_list_resources():
 @api_v1_bp.route("/metrics", methods=["GET"])
 def api_share_metrics():
     """
-    查看已同步的分享链接转化数据总览与排行（受公开 API 开关、API Key 与频控保护）
+    查看已同步的分享链接转化数据总览与排行（受公开 API 开关、分级令牌与频控保护）
     """
     if not is_public_search_api_enabled():
         return jsonify({"success": False, "message": "公开 API 接口当前已关闭"}), 403
 
-    auth_ok, auth_err, auth_status = verify_api_key_if_configured()
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(required_scope="metrics")
     if not auth_ok:
         return jsonify({"success": False, "message": auth_err}), auth_status
 
@@ -541,6 +571,172 @@ def api_share_metrics():
     days = raw_days if raw_days in (1, 7, 30, 90, 180, 0) else 7
     top_limit = max(1, min(request.args.get("limit", default=10, type=int), 50))
     return jsonify({"success": True, "data": get_metrics_summary(days=days, top_limit=top_limit)})
+
+
+@api_v1_bp.route("/resources/<int:resource_id>/metrics", methods=["GET"])
+def api_resource_metrics_detail(resource_id: int):
+    """查看单条资源的转化数据与历史趋势快照（需 metrics 权限）。"""
+    if not is_public_search_api_enabled():
+        return jsonify({"success": False, "message": "公开 API 接口当前已关闭"}), 403
+
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(required_scope="metrics")
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.share_metrics_service import get_resource_metrics_detail
+
+    limit = max(1, min(request.args.get("limit", default=60, type=int), 200))
+    detail = get_resource_metrics_detail(resource_id, limit=limit)
+    if not detail:
+        return jsonify({"success": False, "message": "资源不存在"}), 404
+    return jsonify({"success": True, "data": detail})
+
+
+@api_v1_bp.route("/auth/me", methods=["GET"])
+def api_auth_me():
+    """校验当前应用令牌或管理员登录态，返回授权范围（不含任何敏感凭证）。"""
+    auth = resolve_request_auth(record_usage=False)
+    if not auth["authenticated"]:
+        return jsonify({"success": False, "message": auth["error"]}), auth["status"]
+    return jsonify({
+        "success": True,
+        "data": {
+            "auth_type": auth["auth_type"],
+            "name": auth["name"],
+            "token_id": auth["token_id"],
+            "token_prefix": auth["token_prefix"],
+            "scopes": auth["scopes"],
+        },
+    })
+
+
+@api_v1_bp.route("/accounts", methods=["GET"])
+def api_list_accounts():
+    """查看网盘账号池脱敏状态与剩余空间（仅限 admin 权限，绝不返回 Cookie/Token）。"""
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(required_scope="admin", require_auth=True)
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.db.accounts import get_all_accounts
+
+    cloud_name = request.args.get("cloud_name", "", type=str).strip() or None
+    raw_accounts = get_all_accounts(cloud_name=cloud_name)
+    safe_accounts = []
+    for acc in raw_accounts:
+        safe_accounts.append({
+            "id": acc.get("id"),
+            "cloud_name": acc.get("cloud_name") or "",
+            "account_name": acc.get("account_name") or "",
+            "username": acc.get("username") or "",
+            "is_active": bool(acc.get("is_active")),
+            "is_valid": bool(acc.get("is_valid")),
+            "priority": int(acc.get("priority") or 0),
+            "vip_status": int(acc.get("vip_status") or 0),
+            "total_space_bytes": int(acc.get("total_space_bytes") or 0),
+            "used_space_bytes": int(acc.get("used_space_bytes") or 0),
+            "left_space_bytes": int(acc.get("left_space_bytes") or 0),
+            "last_checked_at": str(acc["last_checked_at"]) if acc.get("last_checked_at") else None,
+        })
+    return jsonify({"success": True, "data": {"accounts": safe_accounts, "total": len(safe_accounts)}})
+
+
+@api_v1_bp.route("/metrics/sync", methods=["POST"])
+def api_sync_metrics():
+    """触发从网盘拉取最新分享转化指标（仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.share_metrics_service import sync_share_metrics
+
+    account_id = data.get("account_id")
+    if account_id is not None:
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 account_id 参数"}), 400
+
+    limit_per_account = max(1, min(int(data.get("limit") or 200), 500))
+    force = bool(data.get("force", False))
+    result = sync_share_metrics(account_id=account_id, limit_per_account=limit_per_account, force=force)
+    if result.get("skipped"):
+        return jsonify({"success": True, "message": result.get("message", "同步跳过"), "data": result})
+    msg = (
+        f"同步完成：检查 {result['accounts_checked']} 个账号，"
+        f"抓取 {result['fetched_records']} 条分享，更新 {result['updated_resources']} 条库内资源"
+    )
+    return jsonify({"success": True, "message": msg, "data": result})
+
+
+@api_v1_bp.route("/save", methods=["POST"])
+def api_permanent_save():
+    """持久化转存外部链接并写入站长资源库（仅限 admin 权限，不写入短期临时清理队列）。"""
+    start_time = time.time()
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    url = str(data.get("url") or data.get("share_url") or "").strip()
+    title = str(data.get("title") or data.get("name") or "未命名资源").strip()
+    if not url:
+        return jsonify({"success": False, "message": "缺少必填参数: url"}), 400
+
+    from src.pan_operator import create_share
+    from src.services.temp_share_service import SUPPORTED_DYNAMIC_NETDISKS
+    from src.utils.netdisk_utils import match_netdisk_link
+
+    cloud_name = str(data.get("cloud_name") or data.get("netdisk_name") or "").strip()
+    if not cloud_name:
+        cloud_name = match_netdisk_link(url) or ""
+
+    drive_key = SUPPORTED_DYNAMIC_NETDISKS.get(cloud_name)
+    if not drive_key:
+        return jsonify({"success": False, "message": f"无法识别或暂不支持持久化转存该网盘: {cloud_name or url}"}), 400
+
+    save_payload = {
+        "share_url": url,
+        "title": title,
+        "name": title,
+        "cloud_name": cloud_name,
+        "save_to_netdisk": {drive_key: True},
+        "password": data.get("password"),
+        "size_bytes": int(data.get("size_bytes") or 0),
+        "remark": str(data.get("remark") or f"API 持久化转存自: {url}"),
+    }
+
+    try:
+        result = create_share(save_payload)
+    except Exception as exc:
+        logger.error("API /save 持久化转存异常: %s", exc, exc_info=True)
+        return jsonify({"success": False, "message": f"持久化转存异常: {exc}"}), 500
+
+    duration_ms = int((time.time() - start_time) * 1000)
+    if not result:
+        record_log(
+            log_type="transfer",
+            action="api.v1.save",
+            query_text=url,
+            status_code=500,
+            error_message="持久化转存或创建分享失败",
+            duration_ms=duration_ms,
+        )
+        return jsonify({"success": False, "message": "持久化转存或创建分享失败"}), 500
+
+    record_log(
+        log_type="transfer",
+        action="api.v1.save",
+        query_text=url,
+        status_code=200,
+        duration_ms=duration_ms,
+        result_count=1,
+    )
+    return jsonify({"success": True, "message": "持久化转存并入库成功", "data": result})
 
 
 @api_v1_bp.route("/docs", methods=["GET"])
