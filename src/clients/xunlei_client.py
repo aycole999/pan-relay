@@ -582,8 +582,6 @@ class XunleiPanClient(BasePanClient):
         """
         info = {
             "username": f"UID:{self.user_id}" if self.user_id else "",
-            "total_space_bytes": 0,
-            "used_space_bytes": 0,
             "vip_status": 0,
         }
         token = self._get_access_token()
@@ -595,8 +593,15 @@ class XunleiPanClient(BasePanClient):
             if about_resp:
                 quota = about_resp.get("quota") or {}
                 space = about_resp.get("space") or {}
-                info["total_space_bytes"] = int(quota.get("limit") or space.get("total") or space.get("total_bytes") or 0)
-                info["used_space_bytes"] = int(quota.get("usage") or space.get("used") or space.get("used_bytes") or 0)
+                # 配额缺失时保留上次成功的读数；实际返回的零用量仍需同步。
+                total = int(quota.get("limit") or space.get("total") or space.get("total_bytes") or 0)
+                used = quota.get("usage")
+                if used is None:
+                    used = space.get("used", space.get("used_bytes"))
+                if total > 0 and used is not None:
+                    used = int(used)
+                    if used >= 0:
+                        info.update(total_space_bytes=total, used_space_bytes=used)
                 user = about_resp.get("user") or {}
                 name = user.get("name") or user.get("nickname") or ""
                 if name:

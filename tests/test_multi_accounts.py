@@ -177,6 +177,30 @@ class TestMultiAccounts(unittest.TestCase):
         self.assertEqual(len(matched), 1)
         self.assertEqual(matched[0]["account_id"], 42)
 
+    def test_xunlei_quota_refresh(self):
+        from src.clients.xunlei_client import XunleiPanClient
+        from src.db.accounts import create_account, get_account_by_id
+        from src.services.account_pool_manager import AccountPoolManager
+
+        account_id = create_account({
+            "cloud_name": "迅雷网盘", "account_name": "容量测试", "credential": "test",
+        })
+        responses = [
+            {"quota": {"limit": "1024", "usage": "128"}},
+            {"error": "quota_unavailable"},
+            {"quota": {"limit": "1024", "usage": "0"}},
+        ]
+        with patch.object(XunleiPanClient, "_get_access_token", return_value="test"), \
+             patch.object(XunleiPanClient, "_request_pan", side_effect=responses):
+            for used, expected_message in [(128, "已同步"), (128, "未取得"), (0, "已同步")]:
+                ok, message, _ = AccountPoolManager.get_instance().inspect_and_refresh_account(account_id)
+                self.assertTrue(ok)
+                self.assertIn(expected_message, message)
+                account = get_account_by_id(account_id)
+                self.assertEqual(account["total_space_bytes"], 1024)
+                self.assertEqual(account["used_space_bytes"], used)
+                self.assertEqual(account["left_space_bytes"], 1024 - used)
+
     def test_admin_api_endpoints(self):
         from app import app
         from src.utils.auth_utils import create_jwt_token

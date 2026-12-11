@@ -80,7 +80,7 @@ async function loadCloudAccounts(cloud = null) {
 }
 
 function renderStorageBarHtml(acc) {
-    const unsupportedSpaceClouds = ['悟空网盘', '移动云盘', '迅雷网盘', '迅雷'];
+    const unsupportedSpaceClouds = ['悟空网盘', '移动云盘'];
     if (unsupportedSpaceClouds.includes(acc.cloud_name)) {
         return `
             <div class="w-40 flex flex-col gap-1.5 py-0.5" title="该网盘平台暂不支持接口探测容量">

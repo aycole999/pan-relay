@@ -316,8 +316,9 @@ class AccountPoolManager:
                 client.get_or_create_dir("PanRelay_Health")
 
             # 2. 获取实时用户信息与空间容量配额
+            live_info = {}
             if hasattr(client, "get_user_and_space_info"):
-                live_info = client.get_user_and_space_info()
+                live_info = client.get_user_and_space_info() or {}
                 if live_info:
                     if live_info.get("username"):
                         info["username"] = live_info["username"]
@@ -341,7 +342,9 @@ class AccountPoolManager:
             }
             update_account(account_id, update_data)
             record_account_keepalive(account_id)
-            if cloud_name in ("悟空网盘", "移动云盘", "迅雷网盘", "迅雷"):
+            if cloud_name in ("迅雷网盘", "迅雷") and not live_info.get("total_space_bytes"):
+                return True, "凭证有效，本次未取得空间配额", info
+            if cloud_name in ("悟空网盘", "移动云盘"):
                 return True, "凭证有效，账号状态就绪（该平台暂不支持容量探测）", info
             return True, "凭证有效，空间配额与账号信息已同步", info
 
