@@ -958,6 +958,14 @@ def update_account_api(account_id: int):
     if not success:
         return jsonify({"success": False, "message": "更新账号失败"}), 500
 
+    # 若后台修改了凭证或扩展字段，立即清理进程内令牌轮换缓存，避免旧失效令牌覆写新凭证
+    if "credential" in data or "extra_data" in data:
+        from src.clients.aliyun_client import invalidate_aliyun_account_cache
+        from src.clients.xunlei_client import invalidate_xunlei_account_cache
+
+        invalidate_xunlei_account_cache(account_id)
+        invalidate_aliyun_account_cache(account_id)
+
     auto_test = data.get("auto_test", False) or data.get("retest", False) or ("credential" in data and data["credential"] != existing.get("credential"))
     if auto_test:
         def _bg_test(acc_id):
@@ -988,6 +996,12 @@ def delete_account_api(account_id: int):
     success = delete_account(account_id)
     if not success:
         return jsonify({"success": False, "message": "删除账号失败"}), 500
+
+    from src.clients.aliyun_client import invalidate_aliyun_account_cache
+    from src.clients.xunlei_client import invalidate_xunlei_account_cache
+
+    invalidate_xunlei_account_cache(account_id)
+    invalidate_aliyun_account_cache(account_id)
 
     return jsonify({"success": True, "message": "账号删除成功"})
 

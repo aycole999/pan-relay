@@ -41,7 +41,7 @@ CLOUD_CLIENT_MAP: Dict[str, Type] = {
 
 
 def _parse_xunlei_credential_dict(raw_credential: str, extra_data: Optional[str] = None) -> Dict[str, str]:
-    """解析迅雷网盘凭据"""
+    """解析迅雷网盘凭据：优先以 credential 为准，缺失字段再从历史 extra_data 兜底。"""
     result = {
         "refresh_token": "",
         "captcha_sign": "",
@@ -49,28 +49,29 @@ def _parse_xunlei_credential_dict(raw_credential: str, extra_data: Optional[str]
         "client_id": "",
         "device_id": "",
     }
-    # 优先检查 extra_data
-    if extra_data:
-        try:
-            extra = json.loads(extra_data) if isinstance(extra_data, str) else extra_data
-            if isinstance(extra, dict):
-                for k in result.keys():
-                    if extra.get(k):
-                        result[k] = str(extra[k]).strip()
-        except Exception:
-            pass
-
-    # 其次检查 credential 字段
+    # 1. 优先解析主 credential 字段（后台更新与自动轮换均写入此处）
     if raw_credential:
         try:
             parsed = json.loads(raw_credential)
             if isinstance(parsed, dict):
                 for k in result.keys():
-                    if parsed.get(k) and not result[k]:
+                    if parsed.get(k):
                         result[k] = str(parsed[k]).strip()
-        except Exception:
-            if not result["refresh_token"]:
+            else:
                 result["refresh_token"] = raw_credential.strip()
+        except Exception:
+            result["refresh_token"] = raw_credential.strip()
+
+    # 2. 仅对主凭证未提供的字段回退历史 extra_data，避免旧 extra_data 覆盖新 refresh_token
+    if extra_data:
+        try:
+            extra = json.loads(extra_data) if isinstance(extra_data, str) else extra_data
+            if isinstance(extra, dict):
+                for k in result.keys():
+                    if extra.get(k) and not result[k]:
+                        result[k] = str(extra[k]).strip()
+        except Exception:
+            pass
 
     return result
 
@@ -125,13 +126,20 @@ class AccountPoolManager:
                 except TypeError:
                     return client_cls(cred_dict)
             elif cloud_name == "阿里云盘":
-                # 阿里接收 refresh_token 字符串
+                # 阿里接收 refresh_token 字符串；优先使用主 credential，仅在缺失时兜底 extra_data
                 rt = credential.strip()
-                if extra_data:
+                if rt.startswith("{"):
+                    try:
+                        parsed_cred = json.loads(rt)
+                        if isinstance(parsed_cred, dict) and parsed_cred.get("refresh_token"):
+                            rt = str(parsed_cred["refresh_token"]).strip()
+                    except Exception:
+                        pass
+                if not rt and extra_data:
                     try:
                         parsed = json.loads(extra_data)
                         if isinstance(parsed, dict) and parsed.get("refresh_token"):
-                            rt = parsed["refresh_token"].strip()
+                            rt = str(parsed["refresh_token"]).strip()
                     except Exception:
                         pass
                 try:
@@ -362,7 +370,9 @@ class AccountPoolManager:
                 if hasattr(client, "_get_access_token"):
                     token = client._get_access_token()
                     if not token:
-                        raise ValueError("迅雷 refresh_token 已过期或无效，请重新授权")
+                        detail = getattr(client, "last_auth_error", "") or ""
+                        suffix = f"（{detail}）" if detail else ""
+                        raise ValueError(f"迅雷 refresh_token 已过期或无效，请重新授权{suffix}")
                     if client.refresh_token:
                         cred_raw = account.get("credential") or ""
                         if cred_raw.startswith("{"):

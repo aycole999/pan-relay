@@ -3,7 +3,7 @@ import logging
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
@@ -17,6 +17,8 @@ _ALIYUN_ACCESS_TOKEN_CACHE: Dict[str, Dict[str, Any]] = {}
 _ALIYUN_LOCK_GUARD = threading.Lock()
 _ALIYUN_TOKEN_LOCKS: Dict[str, threading.Lock] = {}
 _ALIYUN_ACCOUNT_LATEST_RT: Dict[int, str] = {}
+# 记录已轮换淘汰的旧 refresh_token，仅对旧令牌快进，绝不覆盖后台新提交的凭证
+_ALIYUN_SUPERSEDED_RT: Dict[int, Set[str]] = {}
 
 
 def _get_aliyun_token_lock(lock_key: str) -> threading.Lock:
@@ -28,12 +30,24 @@ def _get_aliyun_token_lock(lock_key: str) -> threading.Lock:
         return lock
 
 
+def invalidate_aliyun_account_cache(account_id: Optional[int]) -> None:
+    """在后台更新/删除阿里云盘账号凭证时清理内存轮换缓存。"""
+    if account_id is None:
+        return
+    acc_id = int(account_id)
+    with _ALIYUN_LOCK_GUARD:
+        old_latest = _ALIYUN_ACCOUNT_LATEST_RT.pop(acc_id, None)
+        old_superseded = _ALIYUN_SUPERSEDED_RT.pop(acc_id, set())
+    for rt in ({old_latest} if old_latest else set()) | set(old_superseded):
+        if rt:
+            _ALIYUN_ACCESS_TOKEN_CACHE.pop(rt, None)
+
+
 class AliyunPanClient(BasePanClient):
     def __init__(self, refresh_token: str, account_id: Optional[int] = None) -> None:
         self.account_id = int(account_id) if account_id is not None else None
         self.refresh_token = refresh_token.strip()
-        if self.account_id is not None and self.account_id in _ALIYUN_ACCOUNT_LATEST_RT:
-            self.refresh_token = _ALIYUN_ACCOUNT_LATEST_RT[self.account_id]
+        self._sync_refresh_token_from_rotation_cache()
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -338,11 +352,26 @@ class AliyunPanClient(BasePanClient):
             return False
         return True
 
+    def _sync_refresh_token_from_rotation_cache(self) -> None:
+        """仅当当前持有并发轮换前的旧令牌时才快进至最新令牌；新凭证自动淘汰旧缓存。"""
+        if self.account_id is None or not self.refresh_token:
+            return
+        with _ALIYUN_LOCK_GUARD:
+            latest = _ALIYUN_ACCOUNT_LATEST_RT.get(self.account_id)
+            if not latest or self.refresh_token == latest:
+                return
+            superseded = _ALIYUN_SUPERSEDED_RT.get(self.account_id, set())
+            if self.refresh_token in superseded:
+                self.refresh_token = latest
+            else:
+                _ALIYUN_ACCOUNT_LATEST_RT.pop(self.account_id, None)
+                _ALIYUN_SUPERSEDED_RT.pop(self.account_id, None)
+                _ALIYUN_ACCESS_TOKEN_CACHE.pop(latest, None)
+
     def _refresh_access_token(self, force: bool = False) -> None:
         global _ALIYUN_ACCESS_TOKEN_CACHE
 
-        if self.account_id is not None and self.account_id in _ALIYUN_ACCOUNT_LATEST_RT:
-            self.refresh_token = _ALIYUN_ACCOUNT_LATEST_RT[self.account_id]
+        self._sync_refresh_token_from_rotation_cache()
 
         now = time.time()
         cached = _ALIYUN_ACCESS_TOKEN_CACHE.get(self.refresh_token)
@@ -354,8 +383,7 @@ class AliyunPanClient(BasePanClient):
 
         lock_key = f"acc:{self.account_id}" if self.account_id is not None else f"rt:{self.refresh_token}"
         with _get_aliyun_token_lock(lock_key):
-            if self.account_id is not None and self.account_id in _ALIYUN_ACCOUNT_LATEST_RT:
-                self.refresh_token = _ALIYUN_ACCOUNT_LATEST_RT[self.account_id]
+            self._sync_refresh_token_from_rotation_cache()
             now = time.time()
             cached = _ALIYUN_ACCESS_TOKEN_CACHE.get(self.refresh_token)
             if not force and cached and cached.get("access_token") and now < cached.get("expires_at", 0) - 60:
@@ -377,6 +405,11 @@ class AliyunPanClient(BasePanClient):
                 err_code = (data or {}).get("code") or "未知原因"
                 err_msg = (data or {}).get("message") or "refresh_token 无效或已过期"
                 logger.error("阿里云盘认证失败: %s (%s)", err_msg, err_code)
+                _ALIYUN_ACCESS_TOKEN_CACHE.pop(self.refresh_token, None)
+                if self.account_id is not None:
+                    with _ALIYUN_LOCK_GUARD:
+                        if _ALIYUN_ACCOUNT_LATEST_RT.get(self.account_id) == self.refresh_token:
+                            _ALIYUN_ACCOUNT_LATEST_RT.pop(self.account_id, None)
                 raise ValueError(f"阿里云盘 refresh_token 无效或已过期: {err_msg}")
 
             old_rt = self.refresh_token
@@ -384,7 +417,13 @@ class AliyunPanClient(BasePanClient):
             if new_rt and new_rt != old_rt:
                 self.refresh_token = new_rt
                 if self.account_id is not None:
-                    _ALIYUN_ACCOUNT_LATEST_RT[self.account_id] = new_rt
+                    with _ALIYUN_LOCK_GUARD:
+                        superseded = _ALIYUN_SUPERSEDED_RT.setdefault(self.account_id, set())
+                        if len(superseded) >= 32:
+                            superseded.clear()
+                        superseded.add(old_rt)
+                        superseded.discard(new_rt)
+                        _ALIYUN_ACCOUNT_LATEST_RT[self.account_id] = new_rt
                     try:
                         from src.db.accounts import update_account_credential
                         update_account_credential(self.account_id, new_rt)

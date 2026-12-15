@@ -50,8 +50,10 @@ class TestHardeningAndFixes(unittest.TestCase):
         xunlei_mod._XUNLEI_ACCESS_TOKEN_CACHE.clear()
         xunlei_mod._XUNLEI_CAPTCHA_TOKEN_CACHE.clear()
         xunlei_mod._XUNLEI_ACCOUNT_LATEST_RT.clear()
+        xunlei_mod._XUNLEI_SUPERSEDED_RT.clear()
         aliyun_mod._ALIYUN_ACCESS_TOKEN_CACHE.clear()
         aliyun_mod._ALIYUN_ACCOUNT_LATEST_RT.clear()
+        aliyun_mod._ALIYUN_SUPERSEDED_RT.clear()
 
     def tearDown(self):
         syscfg_mod.clear_config_cache()
@@ -311,6 +313,113 @@ class TestHardeningAndFixes(unittest.TestCase):
         self.assertIn("HttpOnly", set_cookie)
         self.assertIn("SameSite=Lax", set_cookie)
         self.assertTrue(mock_log.called)
+
+    # --- 回归：后台替换新迅雷/阿里凭证绝不被进程内旧轮换缓存覆写 ---
+    def test_xunlei_new_credential_not_overwritten_by_stale_rotation_cache(self):
+        from src.db.accounts import update_account
+
+        acc_id = create_account({
+            "cloud_name": "迅雷网盘",
+            "account_name": "迅雷主号回归",
+            "credential": json.dumps({"refresh_token": "rt_old_0", "device_id": "dev_a"}),
+        })
+
+        # 1. 首次刷新成功并轮换为 rt_old_1，写入内存态
+        class _RespRotate:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {"access_token": "at_1", "refresh_token": "rt_old_1", "expires_in": 7200}
+
+        c1 = AccountPoolManager.get_instance().create_client_for_account(get_account_by_id(acc_id))
+        with patch("src.clients.xunlei_client.requests.post", return_value=_RespRotate()):
+            self.assertEqual(c1._get_access_token(), "at_1")
+        self.assertEqual(xunlei_mod._XUNLEI_ACCOUNT_LATEST_RT.get(acc_id), "rt_old_1")
+
+        # 2. 模拟 rt_old_1 过期后返回 HTTP 400（带真实迅雷错误体）
+        xunlei_mod._XUNLEI_ACCESS_TOKEN_CACHE.clear()
+        class _Resp400:
+            status_code = 400
+            text = '{"error":"invalid_grant","error_description":"refresh token expired"}'
+            def raise_for_status(self): raise AssertionError("4xx 应在 raise_for_status 前解析报错体")
+            def json(self):
+                return {"error": "invalid_grant", "error_description": "refresh token expired"}
+
+        c_fail = AccountPoolManager.get_instance().create_client_for_account(get_account_by_id(acc_id))
+        with patch("src.clients.xunlei_client.requests.post", return_value=_Resp400()):
+            self.assertEqual(c_fail._get_access_token(), "")
+        self.assertIn("refresh token expired", c_fail.last_auth_error)
+        self.assertNotIn(acc_id, xunlei_mod._XUNLEI_ACCOUNT_LATEST_RT)
+
+        # 3. 即使内存中仍滞留旧轮换态（如未触发 400 时直接改凭证），新手机令牌也绝不被旧缓存覆盖
+        xunlei_mod._XUNLEI_ACCOUNT_LATEST_RT[acc_id] = "rt_old_1"
+        update_account(acc_id, {"credential": json.dumps({"refresh_token": "rt_mobile_fresh", "device_id": "dev_a"})})
+
+        sent_rts = []
+        class _RespFresh:
+            status_code = 200
+            def raise_for_status(self): return None
+            def json(self):
+                return {"access_token": "at_mobile_ok", "refresh_token": "rt_mobile_next", "expires_in": 7200}
+
+        def capture_post(url, json=None, headers=None, timeout=20):
+            sent_rts.append((json or {}).get("refresh_token"))
+            return _RespFresh()
+
+        c2 = AccountPoolManager.get_instance().create_client_for_account(get_account_by_id(acc_id))
+        with patch("src.clients.xunlei_client.requests.post", side_effect=capture_post):
+            self.assertEqual(c2._get_access_token(), "at_mobile_ok")
+        self.assertEqual(sent_rts, ["rt_mobile_fresh"])
+        self.assertEqual(json.loads(get_account_by_id(acc_id)["credential"])["refresh_token"], "rt_mobile_next")
+
+    def test_xunlei_credential_takes_precedence_over_stale_extra_data(self):
+        acc_id = create_account({
+            "cloud_name": "迅雷网盘",
+            "account_name": "extra_data 优先级回归",
+            "credential": json.dumps({"refresh_token": "rt_from_credential", "device_id": "dev_new"}),
+            "extra_data": json.dumps({"refresh_token": "rt_stale_extra", "user_id": "1613331152"}),
+        })
+        c = AccountPoolManager.get_instance().create_client_for_account(get_account_by_id(acc_id))
+        self.assertEqual(c.refresh_token, "rt_from_credential")
+        self.assertEqual(c.device_id, "dev_new")
+        self.assertEqual(c.user_id, "1613331152")
+
+    def test_xunlei_invalidate_account_cache_clears_memory(self):
+        xunlei_mod._XUNLEI_ACCOUNT_LATEST_RT[99] = "rt_cached"
+        xunlei_mod._XUNLEI_SUPERSEDED_RT[99] = {"rt_prev"}
+        xunlei_mod._XUNLEI_ACCESS_TOKEN_CACHE["rt_cached"] = {"access_token": "at_x", "expires_at": time.time() + 3600}
+        xunlei_mod.invalidate_xunlei_account_cache(99)
+        self.assertNotIn(99, xunlei_mod._XUNLEI_ACCOUNT_LATEST_RT)
+        self.assertNotIn(99, xunlei_mod._XUNLEI_SUPERSEDED_RT)
+        self.assertNotIn("rt_cached", xunlei_mod._XUNLEI_ACCESS_TOKEN_CACHE)
+
+    def test_aliyun_new_credential_not_overwritten_by_stale_rotation_cache(self):
+        from src.db.accounts import update_account
+
+        acc_id = create_account({
+            "cloud_name": "阿里云盘",
+            "account_name": "阿里新凭证覆盖回归",
+            "credential": "ali_rt_0",
+        })
+        sent_rts = []
+
+        def fake_post_anon(self_client, url, payload):
+            sent_rts.append(payload.get("refresh_token"))
+            rt_in = payload.get("refresh_token")
+            return {
+                "access_token": f"at_for_{rt_in}",
+                "refresh_token": f"{rt_in}_next",
+                "resource_drive_id": "drv_res_9",
+                "expires_in": 7200,
+            }
+
+        with patch.object(AliyunPanClient, "_post_anonymous", fake_post_anon):
+            AccountPoolManager.get_instance().create_client_for_account(get_account_by_id(acc_id))
+            update_account(acc_id, {"credential": "ali_rt_brand_new"})
+            c2 = AccountPoolManager.get_instance().create_client_for_account(get_account_by_id(acc_id))
+
+        self.assertEqual(sent_rts, ["ali_rt_0", "ali_rt_brand_new"])
+        self.assertEqual(c2.refresh_token, "ali_rt_brand_new_next")
 
 
 if __name__ == "__main__":
