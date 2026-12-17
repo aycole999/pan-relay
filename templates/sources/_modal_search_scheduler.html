@@ -9,16 +9,53 @@
                 <button type="button" class="btn-close" data-ui-dismiss="modal" aria-label="关闭"></button>
             </div>
             <div class="modal-body space-y-5">
-                <p class="text-xs text-slate-500 mb-1">集中配置 API 接口、插件扩展与 Telegram 频道的并发线程数与单次超时规则</p>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <p class="text-xs text-slate-500 m-0">集中配置全网搜索总预算、API 接口、插件扩展与 Telegram 频道的代理、并发线程数与超时规则</p>
+                    <a id="openProxyPanelLink" href="https://proxy.aykeji.work" target="_blank" rel="noopener noreferrer"
+                        class="hidden inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg border border-indigo-200/70 no-underline">
+                        <i class="fas fa-external-link-alt text-[10px]"></i> 打开独立代理控制面板
+                    </a>
+                </div>
+
+                <!-- 0. 全局搜索预算 -->
+                <div class="p-4 bg-indigo-50/50 border border-indigo-200/70 rounded-2xl space-y-2">
+                    <div class="flex items-center justify-between gap-3 flex-wrap">
+                        <div>
+                            <div class="flex items-center gap-2 font-bold text-xs text-slate-800">
+                                <i class="fas fa-stopwatch text-indigo-600"></i> 全网聚合搜索总超时预算（秒）
+                            </div>
+                            <p class="text-[11px] text-slate-500 mt-0.5 mb-0">
+                                到达上限后立刻停止等待剩余慢源并返回已收集结果（同时生效于 Web、开放 API 与远程 MCP，推荐 20~30 秒）
+                            </p>
+                        </div>
+                        <input type="number"
+                            class="px-3 py-1.5 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 text-xs font-mono text-slate-800"
+                            style="width: 110px;" id="searchTotalTimeoutInput" min="5" max="180" value="25">
+                    </div>
+                </div>
                 
                 <!-- 1. API 接口调度 -->
                 <div class="p-4 bg-slate-50 border border-slate-200/80 rounded-2xl space-y-3">
-                    <div class="flex items-center gap-2 font-bold text-xs text-slate-800 border-b border-slate-200/60 pb-2">
-                        <i class="fas fa-code text-blue-500"></i> API 接口调度
+                    <div class="flex items-center justify-between gap-2 border-b border-slate-200/60 pb-2">
+                        <div class="flex items-center gap-2 font-bold text-xs text-slate-800">
+                            <i class="fas fa-code text-blue-500"></i> API 接口调度
+                        </div>
+                        <div class="flex items-center gap-1.5">
+                            <button type="button"
+                                class="px-2 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg border border-indigo-200/70"
+                                onclick="fillSchedulerProxyService('apiProxyInput')">
+                                填入共享代理服务
+                            </button>
+                            <button type="button"
+                                class="px-2 py-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200/70"
+                                id="testApiProxyBtn" onclick="testSchedulerProxy('apiProxyInput', 'https://www.gstatic.com/generate_204', 'testApiProxyBtn')">
+                                测试代理
+                            </button>
+                        </div>
                     </div>
                     <div>
                         <label for="apiProxyInput" class="block text-xs font-semibold text-slate-700 mb-1.5">
-                            API 网络代理 <span class="text-slate-400 font-normal ml-1">（如 http://用户名:密码@代理主机:端口）</span>
+                            API 网络代理 <span class="text-slate-400 font-normal ml-1">（如 socks5h://proxy-service:7890 或 http://用户名:密码@代理主机:端口）</span>
                         </label>
                         <input type="text"
                             class="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none transition-all font-mono text-xs text-slate-800"
@@ -72,17 +109,35 @@
 
                 <!-- 3. Telegram 抓取调度 -->
                 <div class="p-4 bg-slate-50 border border-slate-200/80 rounded-2xl space-y-3">
-                    <div class="flex items-center gap-2 font-bold text-xs text-slate-800 border-b border-slate-200/60 pb-2">
-                        <i class="fab fa-telegram-plane text-sky-500"></i> Telegram 抓取调度
+                    <div class="flex items-center justify-between gap-2 border-b border-slate-200/60 pb-2 flex-wrap">
+                        <div class="flex items-center gap-2 font-bold text-xs text-slate-800">
+                            <i class="fab fa-telegram-plane text-sky-500"></i> Telegram 抓取调度
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <label class="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer m-0">
+                                <input type="checkbox" id="tgEnabledToggle" class="form-check-input m-0" checked>
+                                <span>启用 TG 搜索</span>
+                            </label>
+                            <button type="button"
+                                class="px-2 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg border border-indigo-200/70"
+                                onclick="fillSchedulerProxyService('tgProxyInput')">
+                                填入共享代理服务
+                            </button>
+                            <button type="button"
+                                class="px-2 py-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200/70"
+                                id="testTgProxyBtn" onclick="testSchedulerProxy('tgProxyInput', 'https://t.me/s/telegram', 'testTgProxyBtn')">
+                                测试连通 t.me
+                            </button>
+                        </div>
                     </div>
                     <div class="space-y-3">
                         <div>
                             <label for="tgProxyInput" class="block text-xs font-semibold text-slate-700 mb-1.5">
-                                Telegram 网络代理 <span class="text-slate-400 font-normal ml-1">（如 socks5://127.0.0.1:7890）</span>
+                                Telegram 网络代理 <span class="text-slate-400 font-normal ml-1">（推荐使用内置代理服务 socks5h://proxy-service:7890）</span>
                             </label>
                             <input type="text"
                                 class="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none transition-all font-mono text-xs text-slate-800"
-                                id="tgProxyInput" placeholder="留空则使用系统直连">
+                                id="tgProxyInput" placeholder="留空则使用系统直连（国内服务器无法直连 t.me，连续失败 4 次自动熔断）" autocomplete="off" spellcheck="false">
                         </div>
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                             <div>
@@ -91,15 +146,15 @@
                                 </label>
                                 <input type="number"
                                     class="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 text-xs text-slate-800"
-                                    id="tgTimeoutInput" min="1" max="60" value="10">
+                                    id="tgTimeoutInput" min="1" max="60" value="8">
                             </div>
                             <div>
                                 <label for="tgMaxWorkersInput" class="block text-xs font-semibold text-slate-700 mb-1.5">
-                                    并发拉取线程数
+                                    并发拉取线程数（推荐 16~24）
                                 </label>
                                 <input type="number"
                                     class="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 text-xs text-slate-800"
-                                    id="tgMaxWorkersInput" min="1" max="16" value="4">
+                                    id="tgMaxWorkersInput" min="1" max="32" value="16">
                             </div>
                         </div>
                     </div>

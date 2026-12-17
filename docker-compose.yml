@@ -22,6 +22,12 @@ services:
       - SQLITE_DB_PATH=${DOCKER_SQLITE_DB_PATH:-/app/data/pan-relay.db}
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
+      # 独立共享代理服务（可选，仅通过 shared-proxy-net 内网访问）
+      - SHARED_PROXY_URL=${SHARED_PROXY_URL:-socks5h://proxy-service:7890}
+      - PROXY_PANEL_URL=${PROXY_PANEL_URL:-https://proxy.aykeji.work}
+    networks:
+      - default
+      - shared-proxy-net
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5004/api/v1/status"]
       interval: 30s
@@ -55,3 +61,8 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+networks:
+  shared-proxy-net:
+    external: true
+    name: shared-proxy-net

@@ -89,14 +89,16 @@ ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD') or 'admin123'
 
 # Telegram 搜索全局选项与配置
 TG_SEARCH_ENABLED = _get_bool_env("TG_SEARCH_ENABLED", True)
-TG_SEARCH_TIMEOUT = _get_int_env("TG_SEARCH_TIMEOUT", 10)
-TG_SEARCH_MAX_WORKERS = _get_int_env("TG_SEARCH_MAX_WORKERS", 4)
+TG_SEARCH_TIMEOUT = _get_int_env("TG_SEARCH_TIMEOUT", 8)
+TG_SEARCH_MAX_WORKERS = _get_int_env("TG_SEARCH_MAX_WORKERS", 16)
 TG_PROXY = os.getenv("TG_PROXY", "").strip()
 API_SEARCH_TIMEOUT = _get_int_env("API_SEARCH_TIMEOUT", 10)
 API_PROXY = os.getenv("API_PROXY", "").strip()
 API_SEARCH_MAX_WORKERS = _get_int_env("API_SEARCH_MAX_WORKERS", 8)
 PLUGIN_SEARCH_TIMEOUT = _get_int_env("PLUGIN_SEARCH_TIMEOUT", 10)
-PLUGIN_SEARCH_MAX_WORKERS = _get_int_env("PLUGIN_SEARCH_MAX_WORKERS", 6)
+PLUGIN_SEARCH_MAX_WORKERS = _get_int_env("PLUGIN_SEARCH_MAX_WORKERS", 8)
+# 单次全网聚合搜索总超时预算（秒），到点立即返回已收集结果，避免慢源/断网拖垮请求与 MCP
+SEARCH_TOTAL_TIMEOUT = _get_int_env("SEARCH_TOTAL_TIMEOUT", 25)
 
 # 网盘链接测活代理（前台测活、资源库巡检、开放 API 测活统一生效；留空直连）
 LINK_CHECK_PROXY = os.getenv("LINK_CHECK_PROXY", "").strip()

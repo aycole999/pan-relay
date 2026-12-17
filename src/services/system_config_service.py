@@ -1026,13 +1026,14 @@ PLUGIN_SETTINGS_KEY = "plugin_settings"
 
 
 def get_search_scheduler_config() -> Dict[str, Any]:
-    """获取三类搜索源的调度参数。"""
+    """获取三类搜索源的调度参数与全网总超时预算。"""
     from src.configs.app_config import (
         API_PROXY,
         API_SEARCH_MAX_WORKERS,
         API_SEARCH_TIMEOUT,
         PLUGIN_SEARCH_MAX_WORKERS,
         PLUGIN_SEARCH_TIMEOUT,
+        SEARCH_TOTAL_TIMEOUT,
         TG_SEARCH_ENABLED,
         TG_PROXY,
         TG_SEARCH_TIMEOUT,
@@ -1040,6 +1041,7 @@ def get_search_scheduler_config() -> Dict[str, Any]:
     )
 
     default_config = {
+        "total_timeout": SEARCH_TOTAL_TIMEOUT,
         "api": {"proxy": API_PROXY or "", "timeout": API_SEARCH_TIMEOUT, "max_workers": API_SEARCH_MAX_WORKERS},
         "tg": {"enabled": TG_SEARCH_ENABLED, "proxy": TG_PROXY or "", "timeout": TG_SEARCH_TIMEOUT, "max_workers": TG_SEARCH_MAX_WORKERS},
         "plugin": {"timeout": PLUGIN_SEARCH_TIMEOUT, "max_workers": PLUGIN_SEARCH_MAX_WORKERS},
@@ -1049,7 +1051,9 @@ def get_search_scheduler_config() -> Dict[str, Any]:
         return default_config
     try:
         parsed = json.loads(raw_value)
+        total_timeout = max(5, min(int(parsed.get("total_timeout", default_config["total_timeout"])), 180))
         return {
+            "total_timeout": total_timeout,
             "api": {"proxy": str(parsed["api"].get("proxy", default_config["api"]["proxy"])).strip(), "timeout": max(int(parsed["api"].get("timeout", default_config["api"]["timeout"])), 1), "max_workers": max(int(parsed["api"].get("max_workers", default_config["api"]["max_workers"])), 1)},
             "tg": {"enabled": bool(parsed["tg"].get("enabled", default_config["tg"]["enabled"])), "proxy": str(parsed["tg"].get("proxy", default_config["tg"]["proxy"])).strip(), "timeout": max(int(parsed["tg"].get("timeout", default_config["tg"]["timeout"])), 1), "max_workers": max(int(parsed["tg"].get("max_workers", default_config["tg"]["max_workers"])), 1)},
             "plugin": {"timeout": max(int(parsed["plugin"].get("timeout", default_config["plugin"]["timeout"])), 1), "max_workers": max(int(parsed["plugin"].get("max_workers", default_config["plugin"]["max_workers"])), 1)},
@@ -1061,17 +1065,26 @@ def get_search_scheduler_config() -> Dict[str, Any]:
 
 def save_search_scheduler_config(data: Dict[str, Any]) -> bool:
     """
-    保存三类搜索源的调度参数。
-    API 代理地址格式无效时抛出 ValueError（由调用方返回给前端）。
+    保存三类搜索源的调度参数与全网总超时预算。
+    代理地址格式无效时抛出 ValueError（由调用方返回给前端）。
     """
     if not isinstance(data, dict):
         return False
-    api_config = data.get("api")
-    if isinstance(api_config, dict) and "proxy" in api_config:
-        from src.utils.proxy_utils import normalize_proxy_url
+    from src.utils.proxy_utils import normalize_proxy_url
 
-        data = {**data, "api": {**api_config, "proxy": normalize_proxy_url(api_config.get("proxy"))}}
-    return set_config_value(SEARCH_SCHEDULER_CONFIG_KEY, data)
+    updated = dict(data)
+    if "total_timeout" in updated:
+        try:
+            updated["total_timeout"] = max(5, min(int(updated["total_timeout"]), 180))
+        except (TypeError, ValueError):
+            raise ValueError("全网搜索总超时必须为 5~180 之间的整数（秒）")
+    api_config = updated.get("api")
+    if isinstance(api_config, dict) and "proxy" in api_config:
+        updated["api"] = {**api_config, "proxy": normalize_proxy_url(api_config.get("proxy"))}
+    tg_config = updated.get("tg")
+    if isinstance(tg_config, dict) and "proxy" in tg_config:
+        updated["tg"] = {**tg_config, "proxy": normalize_proxy_url(tg_config.get("proxy"))}
+    return set_config_value(SEARCH_SCHEDULER_CONFIG_KEY, updated)
 
 
 def get_api_proxy() -> str:

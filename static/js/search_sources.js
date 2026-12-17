@@ -627,12 +627,28 @@
             tgConfig = scheduler.tg || {};
             tgChannels = Array.isArray(channelsData.channels) ? channelsData.channels : [];
 
+            const sharedProxyUrl = configData.shared_proxy?.url || 'socks5h://proxy-service:7890';
+            window.__sharedProxyUrl = sharedProxyUrl;
+            const panelLink = document.getElementById('openProxyPanelLink');
+            if (panelLink) {
+                const pUrl = configData.shared_proxy?.panel_url || '';
+                if (pUrl) {
+                    panelLink.href = pUrl;
+                    panelLink.classList.remove('hidden');
+                } else {
+                    panelLink.classList.add('hidden');
+                }
+            }
+            const totalTimeoutEl = document.getElementById('searchTotalTimeoutInput');
+            if (totalTimeoutEl) totalTimeoutEl.value = scheduler.total_timeout || 25;
+            const tgEnabledEl = document.getElementById('tgEnabledToggle');
+            if (tgEnabledEl) tgEnabledEl.checked = tgConfig.enabled !== false;
             const proxyEl = document.getElementById('tgProxyInput');
             const timeoutEl = document.getElementById('tgTimeoutInput');
             const workersEl = document.getElementById('tgMaxWorkersInput');
             if (proxyEl) proxyEl.value = tgConfig.proxy || '';
-            if (timeoutEl) timeoutEl.value = tgConfig.timeout || 10;
-            if (workersEl) workersEl.value = tgConfig.max_workers || 4;
+            if (timeoutEl) timeoutEl.value = tgConfig.timeout || 8;
+            if (workersEl) workersEl.value = tgConfig.max_workers || 16;
             const apiProxyEl = document.getElementById('apiProxyInput');
             if (apiProxyEl) apiProxyEl.value = scheduler.api?.proxy || '';
             const apiTimeoutEl = document.getElementById('apiTimeoutInput');
@@ -655,7 +671,25 @@
     async function saveTgSearchConfig() {
         const button = document.getElementById('saveTgSearchConfigBtn');
         if (button) button.disabled = true;
-        const payload = { api: { proxy: (document.getElementById('apiProxyInput')?.value || '').trim(), timeout: parseInt(document.getElementById('apiTimeoutInput')?.value || '10', 10), max_workers: parseInt(document.getElementById('apiMaxWorkersInput')?.value || '8', 10) }, tg: { enabled: true, proxy: (document.getElementById('tgProxyInput')?.value || '').trim(), timeout: parseInt(document.getElementById('tgTimeoutInput')?.value || '10', 10), max_workers: parseInt(document.getElementById('tgMaxWorkersInput')?.value || '4', 10) }, plugin: { timeout: parseInt(document.getElementById('pluginTimeoutInput')?.value || '10', 10), max_workers: parseInt(document.getElementById('pluginMaxWorkersInput')?.value || '6', 10) } };
+        const tgEnabledEl = document.getElementById('tgEnabledToggle');
+        const payload = {
+            total_timeout: parseInt(document.getElementById('searchTotalTimeoutInput')?.value || '25', 10),
+            api: {
+                proxy: (document.getElementById('apiProxyInput')?.value || '').trim(),
+                timeout: parseInt(document.getElementById('apiTimeoutInput')?.value || '10', 10),
+                max_workers: parseInt(document.getElementById('apiMaxWorkersInput')?.value || '8', 10),
+            },
+            tg: {
+                enabled: tgEnabledEl ? Boolean(tgEnabledEl.checked) : true,
+                proxy: (document.getElementById('tgProxyInput')?.value || '').trim(),
+                timeout: parseInt(document.getElementById('tgTimeoutInput')?.value || '8', 10),
+                max_workers: parseInt(document.getElementById('tgMaxWorkersInput')?.value || '16', 10),
+            },
+            plugin: {
+                timeout: parseInt(document.getElementById('pluginTimeoutInput')?.value || '10', 10),
+                max_workers: parseInt(document.getElementById('pluginMaxWorkersInput')?.value || '8', 10),
+            },
+        };
         try {
             const data = await readJson(await fetch('/admin/api/search-scheduler-config', {
                 method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
@@ -670,6 +704,35 @@
             if (button) button.disabled = false;
         }
     }
+
+    async function fillSchedulerProxyService(inputId) {
+        const el = document.getElementById(inputId);
+        if (!el) return;
+        const url = window.__sharedProxyUrl || 'socks5h://proxy-service:7890';
+        el.value = url;
+        showToast?.(`已填入共享代理服务地址：${url}（记得点击「保存设置」）`, 'info');
+    }
+    window.fillSchedulerProxyService = fillSchedulerProxyService;
+
+    async function testSchedulerProxy(inputId, targetUrl, btnId) {
+        const btn = document.getElementById(btnId);
+        const proxyVal = (document.getElementById(inputId)?.value || '').trim();
+        if (btn) btn.disabled = true;
+        try {
+            const resp = await fetch('/admin/api/proxy/test', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ proxy: proxyVal, target_url: targetUrl }),
+            });
+            const data = await resp.json();
+            showToast?.(data.message || (data.success ? '代理连通正常' : '代理连接失败'), data.success ? 'success' : 'danger');
+        } catch (error) {
+            showToast?.(`测试失败：${error.message}`, 'danger');
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+    window.testSchedulerProxy = testSchedulerProxy;
 
     async function addTgChannel() {
         const button = document.getElementById('addTgChannelButton');

@@ -796,6 +796,21 @@ def update_link_check_proxy_route():
     })
 
 
+@system_config_bp.route("/admin/api/proxy/test", methods=["POST"])
+@token_required
+def test_proxy_connectivity_route():
+    from src.utils.proxy_utils import test_proxy_connectivity
+
+    data = request.get_json() or {}
+    proxy_url = str(data.get("proxy") or "").strip()
+    target_url = str(data.get("target_url") or "https://t.me/s/telegram").strip()
+    try:
+        result = test_proxy_connectivity(proxy_url, target_url=target_url, timeout=10)
+    except ValueError as err:
+        return jsonify({"success": False, "message": str(err)}), 400
+    return jsonify(result), (200 if result.get("success") else 502)
+
+
 @system_config_bp.route("/admin/api/credential-config", methods=["GET"])
 @token_required
 def get_credential_config():
@@ -1132,8 +1147,17 @@ def import_accounts_csv_api():
 @system_config_bp.route("/admin/api/search-scheduler-config", methods=["GET"])
 @token_required
 def get_search_scheduler_config_api():
+    import os
+
     config = get_search_scheduler_config()
-    return jsonify({"success": True, "config": config})
+    return jsonify({
+        "success": True,
+        "config": config,
+        "shared_proxy": {
+            "url": os.getenv("SHARED_PROXY_URL", "socks5h://proxy-service:7890").strip(),
+            "panel_url": os.getenv("PROXY_PANEL_URL", "").strip(),
+        },
+    })
 
 
 @system_config_bp.route("/admin/api/search-scheduler-config", methods=["PUT"])
@@ -1143,7 +1167,7 @@ def update_search_scheduler_config_api():
     try:
         success = save_search_scheduler_config(data)
     except ValueError as err:
-        return jsonify({"success": False, "message": f"API 网络代理：{err}"}), 400
+        return jsonify({"success": False, "message": f"代理或调度参数无效：{err}"}), 400
     if not success:
         return jsonify({"success": False, "message": "搜索调度配置保存失败"}), 400
 

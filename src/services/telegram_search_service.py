@@ -535,7 +535,25 @@ def parse_telegram_search_html(html, channel):
     return results
 
 
-def search_telegram_channel(keyword, channel, proxy=None, timeout=None, raise_on_error=False):
+def create_telegram_session(pool_size: int = 24) -> requests.Session:
+    """创建可复用 TLS 连接池的 Telegram 抓取 Session，减少重复握手开销。"""
+    session = requests.Session()
+    session.trust_env = False
+    size = max(int(pool_size or 16), 8)
+    adapter = requests.adapters.HTTPAdapter(pool_connections=size, pool_maxsize=size)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def search_telegram_channel(
+    keyword,
+    channel,
+    proxy=None,
+    timeout=None,
+    raise_on_error=False,
+    session: Optional[requests.Session] = None,
+):
     channel = _normalize_channel(channel)
     if not channel:
         if raise_on_error:
@@ -555,14 +573,16 @@ def search_telegram_channel(keyword, channel, proxy=None, timeout=None, raise_on
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
+    req_timeout = (min(4.0, float(timeout)), float(timeout)) if isinstance(timeout, (int, float)) else timeout
 
     try:
-        response = requests.get(
+        getter = session.get if session is not None else requests.get
+        response = getter(
             target_url,
             params={"q": keyword},
             headers=headers,
             proxies=_request_proxies(proxy),
-            timeout=timeout,
+            timeout=req_timeout,
         )
         response.raise_for_status()
 

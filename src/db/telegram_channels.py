@@ -35,8 +35,21 @@ def get_all_channels() -> List[Dict[str, Any]]:
         conn.close()
 
 
+_HEALTH_ORDER = {"healthy": 0, "unknown": 1, "no_data": 2, "error": 3}
+
+
 def get_enabled_channel_names() -> List[str]:
-    return [item["channel"] for item in get_all_channels() if item["is_enabled"]]
+    """返回启用的 Telegram 频道列表，优先排健康、历史命中高、延迟低的频道以加速早停。"""
+    enabled = [item for item in get_all_channels() if item["is_enabled"]]
+    enabled.sort(
+        key=lambda item: (
+            _HEALTH_ORDER.get(str(item.get("health_status") or "unknown").lower(), 1),
+            -int(item.get("result_count") or 0),
+            int(item.get("latency_ms") or 99999),
+            int(item.get("id") or 0),
+        )
+    )
+    return [item["channel"] for item in enabled]
 
 
 def get_channel(channel: str) -> Optional[Dict[str, Any]]:

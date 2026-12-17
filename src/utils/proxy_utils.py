@@ -76,6 +76,49 @@ def _raise_on_proxy_auth_error(response, *args, **kwargs):
     return response
 
 
+def test_proxy_connectivity(proxy_url: str, target_url: str = "https://t.me/s/telegram", timeout: int = 10) -> Dict[str, object]:
+    """通过指定代理（或留空直连）测试目标站点连通性与延迟，供后台测活按钮使用。"""
+    import re
+    import time
+
+    clean_proxy = normalize_proxy_url(proxy_url) if proxy_url else ""
+    proxies = to_requests_proxies(clean_proxy) if clean_proxy else {"http": None, "https": None}
+    safe_target = str(target_url or "https://t.me/s/telegram").strip()
+    if not safe_target.startswith(("http://", "https://")):
+        raise ValueError("测试目标 URL 必须以 http:// 或 https:// 开头")
+
+    t0 = time.monotonic()
+    try:
+        resp = requests.get(
+            safe_target,
+            proxies=proxies,
+            timeout=(min(5, timeout), timeout),
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"},
+            allow_redirects=True,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        ok = resp.status_code < 400
+        return {
+            "success": ok,
+            "status_code": resp.status_code,
+            "latency_ms": elapsed_ms,
+            "proxy_masked": mask_proxy_url(clean_proxy) or "直连",
+            "target_url": safe_target,
+            "message": f"连通正常（HTTP {resp.status_code}，耗时 {elapsed_ms} ms）" if ok else f"目标返回 HTTP {resp.status_code}",
+        }
+    except requests.RequestException as err:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        msg = re.sub(r"://[^/\s@]+@", "://***@", str(err))
+        return {
+            "success": False,
+            "status_code": 0,
+            "latency_ms": elapsed_ms,
+            "proxy_masked": mask_proxy_url(clean_proxy) or "直连",
+            "target_url": safe_target,
+            "message": f"连接失败（耗时 {elapsed_ms} ms）：{msg[:220]}",
+        }
+
+
 def new_proxy_session(proxy_url: str) -> requests.Session:
     """
     创建一个强制经指定代理发出请求的 Session。

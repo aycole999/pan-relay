@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 import jmespath
 import requests
 
-from src.configs.app_config import user_agents
+from src.configs.app_config import SEARCH_TOTAL_TIMEOUT, user_agents
 from src.db.resources import search_resources_by_title_terms, search_resources_advanced
 from src.models.search_item import SearchResultItem
 from src.services.plugin_manager import plugin_manager
@@ -22,7 +22,7 @@ from src.services.system_config_service import (
     get_title_filter_mode,
 )
 from src.services.ad_filter_service import is_ad_filename
-from src.services.telegram_search_service import search_telegram_channel
+from src.services.telegram_search_service import create_telegram_session, search_telegram_channel
 from src.db.telegram_channels import get_enabled_channel_names
 from src.utils.proxy_utils import mask_proxy_url, to_requests_proxies
 from src.utils.netdisk_utils import (
@@ -617,14 +617,24 @@ def _search_plugin(plugin, keyword):
         return []
 
 
-def iter_upstream_search_results(keyword):
-    """按单个上游完成顺序产出 API、Telegram 频道和插件的搜索结果。"""
+def iter_upstream_search_results(keyword, total_timeout: Optional[float] = None):
+    """按单个上游完成顺序产出 API、Telegram 频道和插件的搜索结果。
+
+    内置三层防卡死保障：
+    1. 全局搜索总超时预算（total_timeout，默认 25s），到点立刻截断剩余慢源；
+    2. Telegram 批量请求复用共享 TLS 连接池（减少 100+ 频道反复握手开销）；
+    3. Telegram 通道连续 4 次连接/代理/超时异常自动触发本轮熔断，避免断网时排队空等数分钟。
+    """
     from src.services.system_config_service import get_search_scheduler_config
 
     scheduler_config = get_search_scheduler_config()
     api_config = scheduler_config["api"]
     tg_config = scheduler_config["tg"]
     plugin_config = scheduler_config["plugin"]
+
+    raw_total = total_timeout if total_timeout is not None else scheduler_config.get("total_timeout", SEARCH_TOTAL_TIMEOUT)
+    effective_total_timeout = max(float(raw_total or SEARCH_TOTAL_TIMEOUT), 3.0)
+    overall_deadline = time.monotonic() + effective_total_timeout
 
     api_configs = [
         config
@@ -635,8 +645,8 @@ def iter_upstream_search_results(keyword):
     api_configs = replace_keyword_in_config(api_configs, "[[keyword]]", keyword)
 
     tg_channels = get_enabled_channel_names() if tg_config.get("enabled", True) else []
-    tg_workers = min(max(int(tg_config.get("max_workers", 4)), 1), len(tg_channels))
-    tg_timeout = max(int(tg_config.get("timeout", 10)), 1)
+    tg_workers = min(max(int(tg_config.get("max_workers", 16)), 1), len(tg_channels)) if tg_channels else 0
+    tg_timeout = max(int(tg_config.get("timeout", 8)), 1)
     tg_proxy = tg_config.get("proxy") or None
 
     plugins = plugin_manager.get_enabled_plugins()
@@ -644,6 +654,51 @@ def iter_upstream_search_results(keyword):
     executors = []
     future_types = {}
     future_deadlines = {}
+    tg_futures = set()
+    tg_session = None
+    tg_stop_event = threading.Event()
+    tg_fail_lock = threading.Lock()
+    tg_consecutive_net_errors = 0
+    tg_circuit_threshold = 4
+
+    def _run_tg_channel(channel_name: str):
+        nonlocal tg_consecutive_net_errors
+        if tg_stop_event.is_set() or time.monotonic() >= overall_deadline:
+            return []
+        try:
+            items = search_telegram_channel(
+                keyword,
+                channel_name,
+                proxy=tg_proxy,
+                timeout=tg_timeout,
+                raise_on_error=True,
+                session=tg_session,
+            )
+            with tg_fail_lock:
+                tg_consecutive_net_errors = 0
+            return items
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ProxyError,
+        ):
+            with tg_fail_lock:
+                tg_consecutive_net_errors += 1
+                should_trip = (
+                    tg_consecutive_net_errors >= tg_circuit_threshold
+                    and not tg_stop_event.is_set()
+                )
+                if should_trip:
+                    tg_stop_event.set()
+                    logger.warning(
+                        "Telegram 通道连续 %d 次连接/代理超时失败，本轮已自动熔断并跳过剩余频道（请检查代理服务是否可用）",
+                        tg_consecutive_net_errors,
+                    )
+            return []
+        except requests.RequestException:
+            # 单个频道重定向或 HTTP 404/429 不视为整个 TG 通道断网，仅返回空结果
+            return []
+
     try:
         if api_configs:
             api_executor = concurrent.futures.ThreadPoolExecutor(
@@ -651,58 +706,86 @@ def iter_upstream_search_results(keyword):
             )
             executors.append(api_executor)
             for config in api_configs:
-                future_types[api_executor.submit(process_config, config, keyword, api_config["timeout"])] = "API"
+                future = api_executor.submit(process_config, config, keyword, api_config["timeout"])
+                future_types[future] = "API"
+                future_deadlines[future] = overall_deadline
 
         if tg_channels:
+            tg_session = create_telegram_session(pool_size=max(tg_workers + 4, 16))
             tg_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=tg_workers, thread_name_prefix="tg-search"
             )
             executors.append(tg_executor)
             for channel in tg_channels:
-                future_types[
-                    tg_executor.submit(
-                        search_telegram_channel,
-                        keyword,
-                        channel,
-                        proxy=tg_proxy,
-                        timeout=tg_timeout,
-                    )
-                ] = f"Telegram @{channel}"
+                future = tg_executor.submit(_run_tg_channel, channel)
+                future_types[future] = f"Telegram @{channel}"
+                future_deadlines[future] = overall_deadline
+                tg_futures.add(future)
 
         if plugins:
             plugin_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(plugin_config["max_workers"], len(plugins)), thread_name_prefix="plugin-search"
             )
             executors.append(plugin_executor)
+            plugin_deadline = min(time.monotonic() + plugin_config["timeout"], overall_deadline)
             for plugin in plugins:
                 future = plugin_executor.submit(_search_plugin, plugin, keyword)
                 future_types[future] = f"插件 {plugin.name}"
-                future_deadlines[future] = time.monotonic() + plugin_config["timeout"]
+                future_deadlines[future] = plugin_deadline
 
         pending = set(future_types)
         while pending:
-            expired = [future for future in pending if future_deadlines.get(future, float("inf")) <= time.monotonic()]
+            now = time.monotonic()
+            if tg_stop_event.is_set() and tg_futures:
+                cancelled_tg = [f for f in list(pending) if f in tg_futures and f.cancel()]
+                for f in cancelled_tg:
+                    pending.remove(f)
+                    tg_futures.discard(f)
+            if now >= overall_deadline:
+                logger.warning(
+                    "全网聚合搜索达到总时长预算（%.0fs），已截断剩余 %d 个未完成任务并立即返回",
+                    effective_total_timeout,
+                    len(pending),
+                )
+                tg_stop_event.set()
+                for future in pending:
+                    future.cancel()
+                break
+
+            expired = [future for future in pending if future_deadlines.get(future, overall_deadline) <= now]
             for future in expired:
                 pending.remove(future)
                 future.cancel()
                 logger.warning("%s 搜索超时（限制：%ss）", future_types[future], plugin_config["timeout"])
             if not pending:
                 break
-            next_deadline = min((future_deadlines.get(future, float("inf")) for future in pending), default=float("inf"))
+
+            next_deadline = min(
+                (future_deadlines.get(future, overall_deadline) for future in pending),
+                default=overall_deadline,
+            )
+            wait_timeout = max(min(next_deadline, overall_deadline) - time.monotonic(), 0)
             done, pending = concurrent.futures.wait(
                 pending,
-                timeout=None if next_deadline == float("inf") else max(next_deadline - time.monotonic(), 0),
+                timeout=wait_timeout,
                 return_when=concurrent.futures.FIRST_COMPLETED,
             )
             for future in done:
+                tg_futures.discard(future)
                 source_name = future_types[future]
                 try:
                     yield future.result()
                 except Exception as error:
                     logger.error("%s 搜索任务异常: %s", source_name, error)
     finally:
+        tg_stop_event.set()
         for executor in executors:
             executor.shutdown(wait=False, cancel_futures=True)
+        if tg_session is not None:
+            try:
+                tg_session.close()
+            except Exception:
+                pass
 
 
 def search_in_database(keyword):
