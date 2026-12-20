@@ -79,19 +79,23 @@ class HighBugFixesTest(unittest.TestCase):
     # --- H3: 多账号删除透传 account_id 与 cloud_name ---
     def test_delete_resource_and_cleanup_dead_forward_account_id(self):
         fake_res = {
+            "id": 10,
+            "name": "测试资源",
             "share_link": "https://pan.quark.cn/s/abc",
             "file_id": "fid_99",
             "cloud_name": "夸克网盘",
             "account_id": 42,
         }
-        with patch("src.services.resource_service.delete_resource_by_id", return_value=(True, "ok", fake_res)), \
-             patch("src.services.resource_service.del_share") as mock_del:
+        with patch("src.services.resource_service.get_resource_by_id", return_value=(True, "", fake_res)), \
+             patch("src.services.resource_service.delete_resource_by_id", return_value=(True, "ok", fake_res)), \
+             patch("src.services.resource_service.del_share", return_value=True) as mock_del:
             ok, _ = delete_resource_and_share(10, delete_netdisk_file=True)
             self.assertTrue(ok)
             mock_del.assert_called_once()
             payload = mock_del.call_args[0][0]
             self.assertEqual(payload["account_id"], 42)
             self.assertEqual(payload["cloud_name"], "夸克网盘")
+            self.assertTrue(payload["skip_db_delete"])
 
         dead_item = {
             "id": 11,

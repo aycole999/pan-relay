@@ -22,6 +22,7 @@ class WukongPanClient(BasePanClient):
         self.raw_credential = credential
         self.cookie = ""
         self.token = ""
+        self.last_error = ""
 
         if isinstance(credential, dict):
             self.cookie = str(credential.get("cookie") or credential.get("Cookie") or "").strip()
@@ -282,6 +283,7 @@ class WukongPanClient(BasePanClient):
 
     def del_file(self, file_ids: Union[str, List[str]]) -> bool:
         """从个人网盘中删除文件"""
+        self.last_error = ""
         if not file_ids:
             return True
 
@@ -305,6 +307,7 @@ class WukongPanClient(BasePanClient):
             logger.info(f"悟空网盘文件删除成功: {targets}")
             return True
 
+        self.last_error = f"悟空网盘删除失败: {(res or {}).get('message') or (res or {}).get('msg') or res}"
         logger.error(f"悟空网盘删除失败: {res}")
         return False
 

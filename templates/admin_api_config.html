@@ -1197,9 +1197,9 @@ panrelay metrics sync --force</pre>
                 </div>
             </div>
 
-            <!-- 9 个 MCP 工具速查表 -->
+            <!-- 11 个 MCP 工具速查表 -->
             <div>
-                <h4 class="text-xs font-bold text-slate-800 mb-2">已内置 MCP 工具清单（共 9 个，均无破坏性删除权限）</h4>
+                <h4 class="text-xs font-bold text-slate-800 mb-2">已内置 MCP 工具清单（共 11 个，删除类工具严格限定 admin 权限并标注破坏性提示）</h4>
                 <div class="overflow-x-auto rounded-xl border border-slate-200/80">
                     <table class="w-full text-left text-xs">
                         <thead class="bg-slate-50 text-slate-500 border-b border-slate-200/80">
@@ -1220,6 +1220,8 @@ panrelay metrics sync --force</pre>
                             <tr><td class="px-3 py-2 font-mono text-slate-800">pan_get_resource_metrics</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-sky-600">metrics</td><td class="px-3 py-2 text-slate-600">查看单条资源的历史转化快照序列</td></tr>
                             <tr><td class="px-3 py-2 font-mono text-slate-800">pan_sync_share_metrics</td><td class="px-3 py-2 text-amber-700">同步</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">触发从百度/迅雷/夸克批量拉取最新分享浏览/转存数</td></tr>
                             <tr><td class="px-3 py-2 font-mono text-slate-800">pan_list_accounts</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">查看脱敏后的网盘账号健康状态与剩余空间配额</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_delete_resource</td><td class="px-3 py-2 text-rose-600">删除</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">按 <code class="font-mono">resource_id</code> 删除库内资源，传 <code class="font-mono">delete_netdisk_file=True</code> 先删物理网盘文件（失败默认保库并报真实原因）</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_delete_netdisk_file</td><td class="px-3 py-2 text-rose-600">删除</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">按 <code class="font-mono">cloud_name</code> + <code class="font-mono">file_id</code> 直接删除物理网盘文件/文件夹（适合清理库外或孤儿文件）</td></tr>
                         </tbody>
                     </table>
                 </div>

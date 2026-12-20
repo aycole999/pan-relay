@@ -26,6 +26,7 @@ class QuarkPanClient(BasePanClient):
     ad_pwd_id = "0df525db2bd0"
 
     def __init__(self, credential: str) -> None:
+        self.last_error = ""
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -457,6 +458,7 @@ class QuarkPanClient(BasePanClient):
         )
 
     def del_file(self, file_ids: Union[str, List[str]]) -> bool:
+        self.last_error = ""
         logger.info("夸克网盘删除文件: %s", file_ids)
         normalized_ids = file_ids if isinstance(file_ids, list) else [file_ids]
         data = self._request(
@@ -465,11 +467,22 @@ class QuarkPanClient(BasePanClient):
             payload={"action_type": 2, "filelist": normalized_ids, "exclude_fids": []},
             params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
         )
-        task_id = ((data or {}).get("data") or {}).get("task_id", "")
+        if not data or (data.get("status") is not None and data.get("status") != 200):
+            self.last_error = f"夸克网盘删除失败: {(data or {}).get('message') or '接口返回异常'}"
+            logger.error("%s (%s)", self.last_error, data)
+            return False
+        res_data = (data or {}).get("data") or {}
+        if res_data.get("finish") is True and not res_data.get("task_id"):
+            return True
+        task_id = res_data.get("task_id", "")
         if not task_id:
+            self.last_error = "夸克网盘删除接口未返回 task_id"
             return False
         task_result = self.task(task_id)
-        return bool(task_result)
+        if not task_result:
+            self.last_error = "夸克网盘删除异步任务失败或超时"
+            return False
+        return True
 
     def del_ad_file(self, file_list: List[Dict[str, Any]]) -> None:
         logger.info("夸克网盘删除可能存在广告的文件")

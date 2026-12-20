@@ -13,9 +13,9 @@ Pan-Relay 提供统一的 REST API v1 分级应用令牌（Scoped API Token）�
 | `search` | 搜索全网/自有库资源、链接有效性检测 | 普通外部用户、只读搜索 Agent |
 | `transfer` | 动态转存换链（`/api/v1/transfer`） | 合作方、下游转链 Agent |
 | `metrics` | 查询自有资源库、分享转化总览与历史趋势 | 数据分析、复盘 Agent |
-| `admin` | 永久持久化入库（`/api/v1/save`）、触发转化同步、查看脱敏账号容量 | 站长本人 CLI / 本地 MCP / 自动化脚本 |
+| `admin` | 永久持久化入库（`/api/v1/save`）、触发转化同步、查看脱敏账号容量、删除资源记录与物理网盘文件（`/api/v1/resources/<id>`、`/api/v1/netdisk/delete`） | 站长本人 CLI / 本地 MCP / 自动化脚本 |
 
-> 即使具备 `admin` 权限，REST v1 / CLI / MCP 均**不会返回网盘 Cookie/Token 凭证**，也不暴露删除网盘文件或修改系统配置的危险接口。
+> 即使具备 `admin` 权限，REST v1 / CLI / MCP 均**不会返回网盘 Cookie/Token 凭证**，也不暴露修改系统配置的接口；删除类操作仅限 `admin` 令牌调用并在 MCP 工具元信息中标注 `destructive_hint=True`。
 
 ---
 
@@ -37,6 +37,8 @@ panrelay resources --cloud 百度网盘 --sort view_count --page-size 20
 panrelay metrics summary --days 7 --limit 10
 panrelay metrics history 9 --limit 30
 panrelay metrics sync --force
+panrelay delete-resource 70 --delete-netdisk
+panrelay delete-file --cloud 百度网盘 --file-id "/Pan-Relay分享/资源目录"
 ```
 
 ---

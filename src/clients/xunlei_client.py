@@ -102,6 +102,7 @@ class XunleiPanClient(BasePanClient):
         self.account_id = int(account_id) if account_id is not None else None
         self.refresh_token = (credential.get("refresh_token") or "").strip()
         self.last_auth_error = ""
+        self.last_error = ""
         self._sync_refresh_token_from_rotation_cache()
         self.user_id = str(credential.get("user_id") or "").strip()
         self.client_id = credential.get("client_id") or _CLIENT_ID
@@ -303,7 +304,9 @@ class XunleiPanClient(BasePanClient):
 
     def del_file(self, file_ids: Any) -> bool:
         """从个人网盘中删除转存的临时文件 (实现 BasePanClient 抽象接口)"""
+        self.last_error = ""
         if not file_ids:
+            self.last_error = "迅雷网盘删除操作未提供 file_ids"
             logger.warning("迅雷网盘删除操作未提供 file_ids")
             return False
 
@@ -320,9 +323,11 @@ class XunleiPanClient(BasePanClient):
             normalized_ids = [str(file_ids).strip()]
 
         if not normalized_ids:
+            self.last_error = "迅雷网盘删除操作未解析出有效 file_id"
             return False
 
         success_count = 0
+        errors: List[str] = []
         for fid in normalized_ids:
             result = self._request_pan(
                 "DELETE",
@@ -331,10 +336,23 @@ class XunleiPanClient(BasePanClient):
             )
             if result is not None and not result.get("error_code"):
                 success_count += 1
+            elif result is not None and str(result.get("error_code")) == "5":
+                logger.info("迅雷网盘文件已不存在，按删除成功处理 (%s)", fid)
+                success_count += 1
             else:
-                err_msg = (result or {}).get("error_description") or (result or {}).get("error_code") or "未知原因"
+                err_msg = (
+                    (result or {}).get("error_description")
+                    or (result or {}).get("error_code")
+                    or self.last_error
+                    or self.last_auth_error
+                    or "未知原因"
+                )
+                errors.append(f"{fid}: {err_msg}")
                 logger.warning("迅雷网盘删除文件失败 (%s): %s", fid, err_msg)
-        return success_count > 0
+
+        if errors:
+            self.last_error = "; ".join(errors)
+        return success_count == len(normalized_ids)
 
     def _clean_ad_files_and_folders(self, file_ids: List[str]) -> List[str]:
         """扫描迅雷网盘转存后的文件，智能清理广告/引流文件"""
@@ -686,8 +704,12 @@ class XunleiPanClient(BasePanClient):
     ) -> Optional[Dict[str, Any]]:
         """统一发送网盘 API 请求"""
         access_token = self._get_access_token()
+        if not access_token:
+            self.last_error = self.last_auth_error or "迅雷网盘获取 access_token 失败"
+            return None
         captcha_token = self._get_captcha_token(action)
-        if not access_token or not captcha_token:
+        if not captcha_token:
+            self.last_error = "迅雷网盘获取 captcha_token 失败"
             return None
 
         headers = dict(self.session.headers)
@@ -703,12 +725,25 @@ class XunleiPanClient(BasePanClient):
                 headers=headers,
                 timeout=20,
             )
-            data = response.json()
+            raw_text = (getattr(response, "text", "") or "").strip()
+            if response.ok and not raw_text:
+                return {}
+            try:
+                data = response.json()
+            except ValueError:
+                data = {"error_description": raw_text[:200]} if not response.ok else {}
             if not response.ok:
-                err_msg = data.get("error_description") or data.get("error") or response.text
+                err_msg = (
+                    (data.get("error_description") if isinstance(data, dict) else None)
+                    or (data.get("error") if isinstance(data, dict) else None)
+                    or raw_text[:200]
+                    or f"HTTP {response.status_code}"
+                )
+                self.last_error = f"HTTP {response.status_code}: {err_msg}"
                 logger.error("迅雷网盘接口响应异常 (%s %s): %s", response.status_code, url, err_msg)
-            return data
+            return data if isinstance(data, dict) else {}
         except Exception as exc:
+            self.last_error = f"迅雷网盘接口调用网络异常: {exc}"
             logger.error("迅雷网盘接口调用网络异常 (%s): %s", url, exc)
             return None
 

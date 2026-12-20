@@ -8,6 +8,7 @@ from src.services.resource_service import (
     add_resource_and_share,
     update_resource_info,
     delete_resource_and_share,
+    delete_resource_with_report,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,19 +79,34 @@ def update_resource(resource_id):
 @resources_bp.route("/admin/api/resources/<int:resource_id>", methods=["DELETE"])
 @token_required
 def delete_resource(resource_id):
-    """删除资源"""
+    """删除资源（支持同步物理删除网盘文件，真实反馈删除结果）"""
+    payload = request.get_json(silent=True) or {}
     raw_flag = request.args.get("delete_netdisk_file", None)
     if raw_flag is None:
-        payload = request.get_json(silent=True) or {}
         delete_netdisk_file = bool(payload.get("delete_netdisk_file", False))
     else:
         delete_netdisk_file = str(raw_flag).lower() in ("true", "1", "yes")
 
-    success, message = delete_resource_and_share(resource_id, delete_netdisk_file=delete_netdisk_file)
+    raw_force = request.args.get("force_delete_record", None)
+    if raw_force is None:
+        force_delete_record = bool(payload.get("force_delete_record", False))
+    else:
+        force_delete_record = str(raw_force).lower() in ("true", "1", "yes")
+
+    success, message, report = delete_resource_with_report(
+        resource_id,
+        delete_netdisk_file=delete_netdisk_file,
+        force_delete_record=force_delete_record,
+    )
     if not success:
-        status = 404 if message == "资源不存在" else 500
-        return jsonify({"success": False, "message": message}), status
-    return jsonify({"success": True, "message": message})
+        if message == "资源不存在":
+            status = 404
+        elif report.get("netdisk_status") == "failed":
+            status = 502
+        else:
+            status = 500
+        return jsonify({"success": False, "message": message, "data": report}), status
+    return jsonify({"success": True, "message": message, "data": report})
 
 
 @resources_bp.route("/admin/api/resources/audit", methods=["POST"])

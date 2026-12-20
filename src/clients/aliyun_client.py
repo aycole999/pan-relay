@@ -65,6 +65,7 @@ class AliyunPanClient(BasePanClient):
         )
         self.access_token = ""
         self.drive_id = ""
+        self.last_error = ""
         self._refresh_access_token()
 
     def store(
@@ -326,7 +327,9 @@ class AliyunPanClient(BasePanClient):
         return parent_file_id
 
     def del_file(self, file_ids: List[str]) -> bool:
+        self.last_error = ""
         if not file_ids:
+            self.last_error = "阿里云盘删除操作未提供 file_ids"
             return False
 
         requests_payload = []
@@ -348,7 +351,26 @@ class AliyunPanClient(BasePanClient):
         )
         responses = (result or {}).get("responses") or []
         if not responses:
-            logger.error("阿里云盘删除文件请求失败: %s", (result or {}).get("message") or "无响应")
+            err_msg = (result or {}).get("message") or "无响应"
+            self.last_error = f"阿里云盘删除文件请求失败: {err_msg}"
+            logger.error("阿里云盘删除文件请求失败: %s", err_msg)
+            return False
+
+        errors: List[str] = []
+        for item in responses:
+            status = int(item.get("status") or 200)
+            body = item.get("body") or {}
+            code = str(body.get("code") or "")
+            if status >= 400 or code:
+                if status == 404 or code in ("NotFound.File", "NotFound.FileId"):
+                    logger.warning("阿里云盘目标文件不存在，按已删除处理: %s", body)
+                    continue
+                msg = body.get("message") or code or f"HTTP {status}"
+                errors.append(str(msg))
+
+        if errors:
+            self.last_error = f"阿里云盘删除失败: {'; '.join(errors)}"
+            logger.error("%s", self.last_error)
             return False
         return True
 

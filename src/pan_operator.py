@@ -33,6 +33,18 @@ _TRANSFER_LOCKS_MUTEX = threading.Lock()
 _TRANSFERRED_URL_CACHE: Dict[str, Dict[str, Any]] = {}
 _MAX_TRANSFER_LOCKS = 2000
 _MAX_TRANSFERRED_URL_CACHE = 1000
+_DEL_SHARE_LOCAL = threading.local()
+
+
+def clear_last_del_share_detail() -> None:
+    """清空当前线程上一次 del_share 的结构化执行详情。"""
+    _DEL_SHARE_LOCAL.last_detail = None
+
+
+def get_last_del_share_detail() -> Optional[Dict[str, Any]]:
+    """获取当前线程最近一次 del_share 执行的结构化详情。"""
+    val = getattr(_DEL_SHARE_LOCAL, "last_detail", None)
+    return dict(val) if isinstance(val, dict) else None
 
 
 def _get_transfer_lock(url: str) -> threading.Lock:
@@ -204,6 +216,11 @@ def _handle_netdisk_operation(client_class, client_credential, share_url, to_pdi
             return _execute_delete(client, file_id)
     except Exception as e:
         logger.exception(f"[{getattr(client_class, '__name__', 'NetdiskClient')}] 接口调用异常: {e}")
+        if operation == 'delete':
+            try:
+                setattr(client, "last_error", str(e))
+            except Exception:
+                pass
         if reraise:
             raise
         return (None, None, None) if operation == 'store' else False
@@ -440,25 +457,64 @@ def create_share(share_data):
 
 def del_share(share_data):
     """
-    删除分享及其对应的网盘文件（支持按 account_id 精准路由到转存所用账号）
+    删除分享及其对应的网盘文件（支持按 account_id 精准路由到转存所用账号）。
+    同时将本次执行的结构化状态写入线程局部上下文，便于调用方获取真实跳过/失败原因。
     """
+    clear_last_del_share_detail()
+    skip_db_delete = bool((share_data or {}).get("skip_db_delete", False))
     try:
-        share_url = share_data.get('share_url')
+        share_url = (share_data.get('share_url') or '').strip()
         file_id = share_data.get('file_id')
+        if isinstance(file_id, str):
+            file_id = file_id.strip()
 
         if not share_url and not file_id:
+            _DEL_SHARE_LOCAL.last_detail = {
+                "status": "failed",
+                "deleted": False,
+                "skipped": False,
+                "cloud_name": share_data.get("cloud_name") or "",
+                "account_id": share_data.get("account_id"),
+                "file_id": None,
+                "error": "缺少有效的分享链接或网盘 file_id",
+            }
             return False
 
-        # 1. 获取网盘类型
-        netdisk_type = match_netdisk_link(share_url or '') if share_url else ""
-        if not netdisk_type and share_data.get("cloud_name"):
+        # 1. 获取网盘类型（当 URL 未匹配到具体平台返回 "其他" 时，回退使用数据库记录的 cloud_name）
+        netdisk_type = match_netdisk_link(share_url) if share_url else ""
+        if (not netdisk_type or netdisk_type == "其他") and share_data.get("cloud_name"):
             netdisk_type = share_data.get("cloud_name")
+
+        account_id = share_data.get("account_id")
+        resolved_account_id = account_id
+
+        # 若无有效 file_id，跳过物理删除并记录明确状态，不误报物理删除已执行
+        if not file_id:
+            logger.info(f"[{netdisk_type}] 资源无需物理文件删除(无有效file_id)，直接清理本地记录: {share_url}")
+            if not skip_db_delete and share_url:
+                delete_by_share_link(share_url)
+            with _TRANSFER_LOCKS_MUTEX:
+                keys_to_del = [
+                    k for k, v in _TRANSFERRED_URL_CACHE.items()
+                    if k == share_url
+                    or (isinstance(v, dict) and (v.get("share_link") == share_url or v.get("share_url") == share_url))
+                ]
+                for k in keys_to_del:
+                    _TRANSFERRED_URL_CACHE.pop(k, None)
+            _DEL_SHARE_LOCAL.last_detail = {
+                "status": "skipped",
+                "deleted": False,
+                "skipped": True,
+                "cloud_name": netdisk_type,
+                "account_id": resolved_account_id,
+                "file_id": None,
+                "error": "该资源未记录网盘 file_id（非系统转存资源），已跳过网盘物理删除",
+            }
+            return True
 
         # 2. 优先通过 account_id 精准查找并实例化对应账号客户端
         from src.services.account_pool_manager import AccountPoolManager
         pool_mgr = AccountPoolManager.get_instance()
-        account_id = share_data.get("account_id")
-        resolved_account_id = account_id
         client = None
 
         if account_id:
@@ -472,26 +528,34 @@ def del_share(share_data):
                 client = pool_mgr.create_client_for_account(candidates[0])
 
         if not client:
-            logger.warning(f"无法获取网盘账号客户端执行物理删除: {netdisk_type} ({share_url})")
-            if share_url:
-                delete_by_share_link(share_url)
-            if file_id:
-                delete_by_file_id(_normalize_file_id(file_id))
+            err_msg = f"无法获取 {netdisk_type or '目标网盘'} 有效账号客户端（账号未配置、已停用或凭证初始化失败）"
+            logger.warning(f"{err_msg}: ({share_url or file_id})")
+            if not skip_db_delete:
+                if share_url:
+                    delete_by_share_link(share_url)
+                if file_id:
+                    delete_by_file_id(_normalize_file_id(file_id))
+            _DEL_SHARE_LOCAL.last_detail = {
+                "status": "failed",
+                "deleted": False,
+                "skipped": False,
+                "cloud_name": netdisk_type,
+                "account_id": resolved_account_id,
+                "file_id": file_id,
+                "error": err_msg,
+            }
             return False
 
         # 3. 执行物理删除
-        if file_id:
-            status = _handle_netdisk_operation(client.__class__, client, None, operation="delete", file_id=file_id)
-        else:
-            logger.info(f"[{netdisk_type}] 资源无需物理文件删除(无有效file_id)，直接清理本地记录: {share_url}")
-            status = True
+        status = _handle_netdisk_operation(client.__class__, client, None, operation="delete", file_id=file_id)
 
-        # 3. 逻辑删除（数据库记录清理：按 share_url 与 file_id 清理 resources 表）
+        # 4. 清理缓存、刷新空间并按需清理数据库记录
         if status:
-            if share_url:
-                delete_by_share_link(share_url)
-            if file_id:
-                delete_by_file_id(_normalize_file_id(file_id))
+            if not skip_db_delete:
+                if share_url:
+                    delete_by_share_link(share_url)
+                if file_id:
+                    delete_by_file_id(_normalize_file_id(file_id))
             with _TRANSFER_LOCKS_MUTEX:
                 keys_to_del = [
                     k for k, v in _TRANSFERRED_URL_CACHE.items()
@@ -502,11 +566,40 @@ def del_share(share_data):
                     _TRANSFERRED_URL_CACHE.pop(k, None)
             if file_id and resolved_account_id:
                 pool_mgr.refresh_account_space(resolved_account_id, client=client, async_mode=True)
+            _DEL_SHARE_LOCAL.last_detail = {
+                "status": "deleted",
+                "deleted": True,
+                "skipped": False,
+                "cloud_name": netdisk_type,
+                "account_id": resolved_account_id,
+                "file_id": file_id,
+                "error": "",
+            }
             logger.info(f"成功清理 {netdisk_type} 资源及其数据库记录 (URL={share_url}, file_id={file_id})")
             return True
-        
+
+        client_err = getattr(client, "last_error", "") or getattr(client, "last_auth_error", "")
+        err_msg = client_err or f"{netdisk_type or '目标网盘'} 物理删除返回失败，请检查网盘风控或凭证状态"
+        _DEL_SHARE_LOCAL.last_detail = {
+            "status": "failed",
+            "deleted": False,
+            "skipped": False,
+            "cloud_name": netdisk_type,
+            "account_id": resolved_account_id,
+            "file_id": file_id,
+            "error": err_msg,
+        }
         return False
 
     except Exception as e:
         logger.exception(f"del_share 运行异常: {e}")
+        _DEL_SHARE_LOCAL.last_detail = {
+            "status": "failed",
+            "deleted": False,
+            "skipped": False,
+            "cloud_name": (share_data or {}).get("cloud_name") or "",
+            "account_id": (share_data or {}).get("account_id"),
+            "file_id": (share_data or {}).get("file_id"),
+            "error": f"物理删除执行异常: {e}",
+        }
         return False

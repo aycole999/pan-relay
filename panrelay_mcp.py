@@ -40,6 +40,12 @@ SYNC_ANNOTATIONS = ToolAnnotations(
     idempotent_hint=True,
     open_world_hint=True,
 )
+DESTRUCTIVE_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=True,
+    idempotent_hint=False,
+    open_world_hint=True,
+)
 
 
 def extract_bearer_from_headers(headers: Optional[Any]) -> str:
@@ -72,7 +78,9 @@ def build_mcp_server(
         title="Pan-Relay Netdisk Relay & Analytics",
         description="通用网盘资源搜索、链接验活、转存换链与分享转化数据分析服务",
         instructions=(
-            "通过 Pan-Relay REST API 搜索网盘资源、校验链接有效性、转存生成专属分享链接并查询分享转化数据。"
+            "通过 Pan-Relay REST API 搜索网盘资源、校验链接有效性、转存生成专属分享链接、查询分享转化数据，"
+            "以及在具备 admin 权限时管理/删除资源库记录和网盘物理文件。"
+            "调用删除类工具（pan_delete_resource / pan_delete_netdisk_file）前请先向用户确认目标与是否同步删除网盘物理文件。"
             "若接口返回 HTTP 401/403，请提示用户在 Pan-Relay 后台检查应用令牌是否有效及是否勾选了对应权限范围"
             "（search / transfer / metrics / admin）。"
         ),
@@ -96,11 +104,14 @@ def build_mcp_server(
         try:
             return fn()
         except PanRelayAPIError as exc:
-            return {
+            err_body: Dict[str, Any] = {
                 "success": False,
                 "status_code": exc.status_code,
                 "message": exc.message,
             }
+            if isinstance(exc.payload, dict) and exc.payload.get("data") is not None:
+                err_body["data"] = exc.payload.get("data")
+            return err_body
 
     @mcp.tool(
         name="pan_status",
@@ -307,6 +318,65 @@ def build_mcp_server(
         """查看已配置网盘账号的启用状态、健康状态与剩余空间配额（脱敏，绝不返回凭据；需要 admin 权限）。"""
         return _run_tool(
             lambda: _client_for(ctx).list_accounts(cloud_name=cloud_name.strip())
+        )
+
+    @mcp.tool(
+        name="pan_delete_resource",
+        title="删除自有资源库记录（可选同步删物理网盘）",
+        annotations=DESTRUCTIVE_ANNOTATIONS,
+    )
+    def pan_delete_resource(
+        resource_id: int,
+        delete_netdisk_file: bool = False,
+        force_delete_record: bool = False,
+        ctx: Context = None,  # type: ignore[assignment]
+    ) -> Dict[str, Any]:
+        """删除自有资源库中的指定资源记录，并可选同步物理删除网盘中的对应文件/文件夹（需要 admin 权限）。
+
+        Args:
+            resource_id: 资源 ID（可先通过 pan_list_resources 查询）。
+            delete_netdisk_file: 是否同步调用网盘 API 物理删除文件/文件夹（默认 False 仅删库；
+                                 为 True 时会先删网盘再删库，若网盘返回风控/失败默认保留本地记录并返回真实原因）。
+            force_delete_record: 当 delete_netdisk_file=True 且网盘物理删除失败时，是否仍强制删除本地记录（默认 False）。
+        """
+        return _run_tool(
+            lambda: _client_for(ctx).delete_resource(
+                int(resource_id),
+                delete_netdisk_file=bool(delete_netdisk_file),
+                force_delete_record=bool(force_delete_record),
+            )
+        )
+
+    @mcp.tool(
+        name="pan_delete_netdisk_file",
+        title="直接删除指定网盘中的物理文件或文件夹",
+        annotations=DESTRUCTIVE_ANNOTATIONS,
+    )
+    def pan_delete_netdisk_file(
+        cloud_name: str,
+        file_id: str,
+        account_id: Optional[int] = None,
+        share_url: str = "",
+        clean_db_record: bool = True,
+        ctx: Context = None,  # type: ignore[assignment]
+    ) -> Dict[str, Any]:
+        """直接调用网盘 API 物理删除指定文件或文件夹（需要 admin 权限，适合清理库外或孤儿网盘文件）。
+
+        Args:
+            cloud_name: 网盘名称或简称（如 百度网盘、迅雷网盘、夸克网盘、阿里云盘、UC网盘、光鸭云盘、悟空网盘、移动云盘）。
+            file_id: 网盘文件/文件夹 ID（百度网盘为完整路径如 /Pan-Relay分享/文件名；多文件可传 JSON 数组字符串）。
+            account_id: 可选指定账号池 ID（留空则自动使用该平台首选可用账号）。
+            share_url: 可选关联分享链接（若提供会同步清理对应缓存与临时分享）。
+            clean_db_record: 删除成功后是否同步清理匹配的本地数据库记录与临时分享（默认 True）。
+        """
+        return _run_tool(
+            lambda: _client_for(ctx).delete_netdisk_file(
+                cloud_name=cloud_name.strip(),
+                file_id=file_id.strip(),
+                account_id=int(account_id) if account_id is not None else None,
+                share_url=share_url.strip(),
+                clean_db_record=bool(clean_db_record),
+            )
         )
 
     return mcp

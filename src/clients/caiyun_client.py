@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 class CaiyunPanClient(BasePanClient):
     def __init__(self, credential: Union[str, Dict[str, Any]]) -> None:
+        self.last_error = ""
         if isinstance(credential, str):
             try:
                 parsed = json.loads(credential)
@@ -312,6 +313,7 @@ class CaiyunPanClient(BasePanClient):
         return bool(parsed and parsed[1] and self._transfer(ad_share_url, target_dir_id, parsed[1][:1], parsed[0]))
 
     def del_file(self, file_ids: Union[str, List[str]]) -> bool:
+        self.last_error = ""
         if not file_ids:
             return True
         if isinstance(file_ids, str):
@@ -322,7 +324,11 @@ class CaiyunPanClient(BasePanClient):
                 targets = [file_ids]
         else:
             targets = list(file_ids)
-        return bool(self._request_signed_api(PERSONAL_API_BASE + "/recyclebin/batchTrash", {"fileIds": targets}))
+        res = self._request_signed_api(PERSONAL_API_BASE + "/recyclebin/batchTrash", {"fileIds": targets})
+        if res:
+            return True
+        self.last_error = "移动云盘移入回收站接口失败，请检查 Basic 令牌或账号状态"
+        return False
 
     def get_user_and_space_info(self) -> Dict[str, Any]:
         return {"username": self.account, "total_space_bytes": 0, "used_space_bytes": 0, "vip_status": 0}

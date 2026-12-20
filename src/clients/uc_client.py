@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 class UcPanClient(BasePanClient):
     def __init__(self, cookie: str) -> None:
+        self.last_error = ""
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -368,7 +369,9 @@ class UcPanClient(BasePanClient):
         return parent_dir_id
 
     def del_file(self, file_ids: List[str]) -> bool:
+        self.last_error = ""
         if not file_ids:
+            self.last_error = "UC 网盘删除操作未提供 file_ids"
             return False
 
         result = self._request(
@@ -377,7 +380,18 @@ class UcPanClient(BasePanClient):
             {"action_type": 2, "exclude_fids": [], "filelist": file_ids},
             params={"pr": "UCBrowser", "fr": "pc"},
         )
-        return bool(result) and result.get("status") == 200
+        if not result or result.get("status") != 200:
+            self.last_error = f"UC 网盘删除失败: {(result or {}).get('message') or '接口返回异常'}"
+            logger.error("%s (%s)", self.last_error, result)
+            return False
+        res_data = result.get("data") or {}
+        task_id = res_data.get("task_id")
+        if task_id and res_data.get("finish") is not True:
+            task_result = self._wait_task(task_id)
+            if not task_result:
+                self.last_error = "UC 网盘删除异步任务失败或超时"
+                return False
+        return True
 
     def _wait_task(self, task_id: str, retries: int = 50) -> Optional[Dict[str, Any]]:
         if not task_id:

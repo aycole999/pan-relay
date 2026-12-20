@@ -149,6 +149,11 @@ class TestScopedAuthAndRoutes(unittest.TestCase):
             403,
         )
         self.assertEqual(self.client.post("/api/v1/metrics/sync", json={}, headers=h_search).status_code, 403)
+        self.assertEqual(self.client.delete("/api/v1/resources/1", headers=h_search).status_code, 403)
+        self.assertEqual(
+            self.client.post("/api/v1/netdisk/delete", json={"cloud_name": "百度网盘", "file_id": "/a"}, headers=h_search).status_code,
+            403,
+        )
 
         # 3) transfer_tok 可以调 transfer，但不能调 metrics 或 admin 接口
         with patch("src.routes.api_v1_routes.check_link", return_value={"state": "ok"}), \
@@ -161,6 +166,11 @@ class TestScopedAuthAndRoutes(unittest.TestCase):
             self.assertEqual(tr_ok.status_code, 200)
         self.assertEqual(self.client.get("/api/v1/metrics", headers=h_transfer).status_code, 403)
         self.assertEqual(self.client.get("/api/v1/accounts", headers=h_transfer).status_code, 403)
+        self.assertEqual(self.client.delete("/api/v1/resources/1", headers=h_transfer).status_code, 403)
+        self.assertEqual(
+            self.client.post("/api/v1/netdisk/delete", json={"cloud_name": "迅雷网盘", "file_id": "fid1"}, headers=h_transfer).status_code,
+            403,
+        )
 
         # 4) admin_tok 具备全部权限，/accounts 严格脱敏不返回 credential，/save 返回完整 data
         acc_resp = self.client.get("/api/v1/accounts", headers=h_admin)
@@ -177,6 +187,40 @@ class TestScopedAuthAndRoutes(unittest.TestCase):
             self.assertEqual(save_resp.status_code, 200)
             self.assertEqual(save_resp.get_json()["data"]["id"], 88)
             self.assertEqual(save_resp.get_json()["data"]["share_link"], "https://pan.baidu.com/s/1saved88")
+
+        # 4.1) admin_tok 可删除资源与直接删除物理网盘文件，网盘失败时透传 502 与详细原因
+        with patch(
+            "src.routes.api_v1_routes.delete_resource_with_report",
+            return_value=(True, "已成功从系统及物理网盘删除资源", {"id": 88, "record_deleted": True, "netdisk_status": "deleted"}),
+        ) as mock_del_res:
+            del_ok = self.client.delete("/api/v1/resources/88?delete_netdisk_file=true", headers=h_admin)
+            self.assertEqual(del_ok.status_code, 200)
+            self.assertTrue(del_ok.get_json()["success"])
+            mock_del_res.assert_called_once_with(88, delete_netdisk_file=True, force_delete_record=False)
+
+        with patch(
+            "src.routes.api_v1_routes.delete_resource_with_report",
+            return_value=(
+                False,
+                "网盘物理删除失败，已保留本地记录：账号触发百度安全风控 (errno=132)",
+                {"id": 89, "record_deleted": False, "netdisk_status": "failed", "netdisk_error": "账号触发百度安全风控 (errno=132)"},
+            ),
+        ):
+            del_fail = self.client.delete("/api/v1/resources/89?delete_netdisk_file=true", headers=h_admin)
+            self.assertEqual(del_fail.status_code, 502)
+            self.assertFalse(del_fail.get_json()["success"])
+            self.assertFalse(del_fail.get_json()["data"]["record_deleted"])
+
+        with patch("src.pan_operator.del_share", return_value=True), \
+             patch("src.pan_operator.get_last_del_share_detail", return_value={"status": "deleted", "deleted": True, "cloud_name": "迅雷网盘", "file_id": "VP9xxx", "error": ""}):
+            nd_ok = self.client.post(
+                "/api/v1/netdisk/delete",
+                json={"cloud_name": "迅雷", "file_id": "VP9xxx"},
+                headers=h_admin,
+            )
+            self.assertEqual(nd_ok.status_code, 200)
+            self.assertTrue(nd_ok.get_json()["success"])
+            self.assertEqual(nd_ok.get_json()["data"]["cloud_name"], "迅雷网盘")
 
         # 5) 停用令牌立即返回 401
         update_api_token_status(search_only["id"], False)
@@ -346,10 +390,16 @@ class TestCliAndMcpServer(unittest.TestCase):
             "pan_get_resource_metrics",
             "pan_sync_share_metrics",
             "pan_list_accounts",
+            "pan_delete_resource",
+            "pan_delete_netdisk_file",
         }
         self.assertEqual(tool_names, expected)
+        destructive_tools = {"pan_delete_resource", "pan_delete_netdisk_file"}
         for t in tools:
-            self.assertFalse(t.annotations.destructive_hint, f"MCP 工具 {t.name} 不应暴露破坏性操作")
+            if t.name in destructive_tools:
+                self.assertTrue(t.annotations.destructive_hint, f"MCP 删除工具 {t.name} 必须标注 destructive_hint=True")
+            else:
+                self.assertFalse(t.annotations.destructive_hint, f"MCP 非删除工具 {t.name} 不应标注破坏性操作")
 
         # 3) 远程模式无请求头调用受保护工具时，直接 401，绝不借用 default_token
         captured = {}
@@ -371,6 +421,27 @@ class TestCliAndMcpServer(unittest.TestCase):
             res_authed = fn(days=7, limit=10, ctx=user_ctx)
             self.assertTrue(res_authed["success"])
             self.assertEqual(captured["token"], "pr_guest_metrics_token")
+
+        # 4) 远程模式删除类 MCP 工具同样强制校验调用方令牌且绝不借用 default_token
+        del_captured = {}
+
+        def _fake_del_res(self, resource_id, *, delete_netdisk_file=False, force_delete_record=False):
+            del_captured["token"] = self.token
+            del_captured["args"] = (resource_id, delete_netdisk_file, force_delete_record)
+            return {"success": True, "message": "已成功从系统及物理网盘删除资源", "data": {"id": resource_id, "netdisk_status": "deleted"}}
+
+        with patch.object(panrelay_client.PanRelayClient, "delete_resource", _fake_del_res):
+            del_fn = server._tool_manager.get_tool("pan_delete_resource").fn
+            unauth_del = del_fn(resource_id=70, delete_netdisk_file=True, ctx=empty_ctx)
+            self.assertFalse(unauth_del["success"])
+            self.assertEqual(unauth_del["status_code"], 401)
+            self.assertNotIn("token", del_captured)
+
+            admin_ctx = SimpleNamespace(headers={"Authorization": "Bearer pr_caller_admin_token"})
+            ok_del = del_fn(resource_id=70, delete_netdisk_file=True, ctx=admin_ctx)
+            self.assertTrue(ok_del["success"])
+            self.assertEqual(del_captured["token"], "pr_caller_admin_token")
+            self.assertEqual(del_captured["args"], (70, True, False))
 
 
 if __name__ == "__main__":

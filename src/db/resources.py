@@ -270,7 +270,7 @@ def list_resources(
         sort_order = "ASC" if order and order.lower() == "asc" else "DESC"
 
         query_sql = f"""
-        SELECT id, name, share_link, cloud_name, type, remarks, account_id, is_replaced, origin_type,
+        SELECT id, file_id, name, share_link, cloud_name, type, remarks, account_id, is_replaced, origin_type,
                health_status, health_message, checked_at,
                view_count, save_count, download_count, metrics_updated_at,
                created_at, updated_at

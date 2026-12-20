@@ -877,10 +877,14 @@ async function loadHealthStats() {
 }
 
 // 资源专用的可选择是否同步删除网盘文件的确认模态框
-function showResourceDeleteConfirmModal(message, title = '确认删除资源') {
+function showResourceDeleteConfirmModal(message, title = '确认删除资源', options = {}) {
     return new Promise((resolve) => {
         let settled = false;
-        
+        const hasFileId = options.hasFileId !== false;
+        const hintHtml = hasFileId
+            ? '勾选后将先调用网盘 API 删除对应文件/文件夹（多数网盘移入回收站），若网盘删除失败（如触发风控或凭证失效）将保留本地记录并提示具体原因；取消勾选仅删本地索引。'
+            : '<span class="text-amber-600">当前资源未绑定网盘 file_id（非系统转存记录），仅支持删除本地索引记录。</span>';
+
         const modalContainer = document.createElement('div');
         modalContainer.className = 'modal fade';
         modalContainer.setAttribute('tabindex', '-1');
@@ -897,11 +901,11 @@ function showResourceDeleteConfirmModal(message, title = '确认删除资源') {
                     <div class="modal-body py-3 text-secondary space-y-3">
                         <div>${formatModalMessage(message)}</div>
                         <div class="p-3 bg-slate-50 border border-slate-200/80 rounded-xl mt-2">
-                            <label class="flex items-center gap-2.5 cursor-pointer text-xs text-slate-700 select-none">
-                                <input type="checkbox" id="deleteNetdiskCheckbox" class="rounded border-slate-300 text-rose-600 focus:ring-rose-500 w-4 h-4">
+                            <label class="flex items-center gap-2.5 ${hasFileId ? 'cursor-pointer text-slate-700' : 'cursor-not-allowed text-slate-400'} text-xs select-none">
+                                <input type="checkbox" id="deleteNetdiskCheckbox" ${hasFileId ? '' : 'disabled'} class="rounded border-slate-300 text-rose-600 focus:ring-rose-500 w-4 h-4">
                                 <span class="font-medium">同步删除物理网盘中的文件/转存文件夹</span>
                             </label>
-                            <p class="text-xs text-slate-400 mt-1 pl-6">勾选后将尝试通过网盘 API 物理清除对应的网盘文件，取消勾选将仅删除系统数据库内的索引记录。</p>
+                            <p class="text-xs text-slate-400 mt-1 pl-6">${hintHtml}</p>
                         </div>
                     </div>
                     <div class="modal-footer border-0 pt-0">
@@ -960,9 +964,11 @@ function showResourceDeleteConfirmModal(message, title = '确认删除资源') {
 async function deleteResource(id) {
     const resource = resourcesData.find(r => r.id === id);
     const titleText = resource ? `资源「${resource.name}」` : `ID 为 ${id} 的资源`;
+    const hasFileId = resource ? Boolean(resource.file_id && String(resource.file_id).trim()) : true;
     const confirmResult = await showResourceDeleteConfirmModal(
         `确定要删除 ${titleText} 吗？此操作不可恢复。`,
-        '确认删除资源'
+        '确认删除资源',
+        { hasFileId }
     );
 
     if (confirmResult.confirmed) {
@@ -971,8 +977,13 @@ async function deleteResource(id) {
             const response = await fetch(`/admin/api/resources/${id}?delete_netdisk_file=${deleteNetdisk}`, { method: 'DELETE' });
             const data = await response.json();
 
-            if (data.success) {
-                showToast(deleteNetdisk ? '已成功从系统及网盘删除资源' : '已成功删除资源本地记录');
+            if (response.ok && data.success) {
+                const netdiskStatus = data.data?.netdisk_status;
+                const toastType = (deleteNetdisk && netdiskStatus === 'skipped') ? 'warning' : 'success';
+                showToast(
+                    data.message || (deleteNetdisk ? '已成功从系统及物理网盘删除资源' : '已成功删除资源本地记录'),
+                    toastType
+                );
                 selectedResourceMap.delete(id);
                 updateSelectionUI();
                 loadResources();
@@ -1459,9 +1470,12 @@ async function deleteSelectedResources() {
         return;
     }
 
+    const selectedItems = Array.from(selectedResourceMap.values());
+    const anyHasFileId = selectedItems.some(r => r && r.file_id && String(r.file_id).trim());
     const confirmResult = await showResourceDeleteConfirmModal(
         `确定要删除已选择的 ${selectedIds.length} 条资源吗？此操作不可撤销。`,
-        '确认批量删除资源'
+        '确认批量删除资源',
+        { hasFileId: anyHasFileId }
     );
 
     if (!confirmResult.confirmed) {
@@ -1476,6 +1490,9 @@ async function deleteSelectedResources() {
     }
 
     let successCount = 0;
+    let netdiskDeletedCount = 0;
+    let netdiskSkippedCount = 0;
+    let firstErrorMsg = '';
 
     try {
         for (const id of selectedIds) {
@@ -1484,11 +1501,26 @@ async function deleteSelectedResources() {
             if (response.ok && data.success) {
                 successCount++;
                 selectedResourceMap.delete(id);
+                if (data.data?.netdisk_status === 'deleted') {
+                    netdiskDeletedCount++;
+                } else if (data.data?.netdisk_status === 'skipped') {
+                    netdiskSkippedCount++;
+                }
+            } else if (!firstErrorMsg && data?.message) {
+                firstErrorMsg = data.message;
             }
         }
 
-        const msgSuffix = deleteNetdisk ? '（已含网盘物理同步删除）' : '';
-        showToast(`批量删除完成${msgSuffix}：成功 ${successCount} 条，失败 ${selectedIds.length - successCount} 条`, successCount === selectedIds.length ? 'success' : 'warning');
+        const failCount = selectedIds.length - successCount;
+        let summaryMsg = `批量删除完成：成功 ${successCount} 条`;
+        if (deleteNetdisk) {
+            summaryMsg += `（物理网盘删除 ${netdiskDeletedCount} 条` + (netdiskSkippedCount > 0 ? `，无 file_id 跳过 ${netdiskSkippedCount} 条` : '') + '）';
+        }
+        if (failCount > 0) {
+            summaryMsg += `，失败 ${failCount} 条` + (firstErrorMsg ? `（${firstErrorMsg}）` : '');
+        }
+        const toastLevel = failCount === 0 ? (netdiskSkippedCount > 0 && netdiskDeletedCount === 0 ? 'warning' : 'success') : (successCount > 0 ? 'warning' : 'danger');
+        showToast(summaryMsg, toastLevel);
         await loadResources();
     } catch (error) {
         showToast('批量删除失败: ' + error.message, 'danger');

@@ -590,7 +590,9 @@ panrelay auth status
 panrelay search "关键词" --scope all --limit 15
 panrelay check "https://pan.baidu.com/s/1xxxx"
 panrelay transfer "https://pan.baidu.com/s/1xxxx" --title "资源名"
-panrelay metrics summary --days 7</pre>
+panrelay metrics summary --days 7
+panrelay delete-resource 70 --delete-netdisk
+panrelay delete-file --cloud 迅雷网盘 --file-id "VP9xxx"</pre>
                 </div>
                 <div class="rounded-xl bg-slate-50 border border-slate-200/80 p-4 space-y-2">
                     <div class="text-xs font-bold text-slate-800"><i class="fas fa-plug text-indigo-500 mr-1"></i> 远程 MCP（Streamable HTTP）接入</div>

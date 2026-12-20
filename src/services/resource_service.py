@@ -7,7 +7,12 @@ from src.db.resources import (
     update_resource_basic_info,
     delete_resource_by_id,
 )
-from src.pan_operator import create_share, del_share
+from src.pan_operator import (
+    clear_last_del_share_detail,
+    create_share,
+    del_share,
+    get_last_del_share_detail,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -122,36 +127,146 @@ def update_resource_info(resource_id: int, resource_data: dict):
     return update_resource_basic_info(resource_id, resource_data)
 
 
-def delete_resource_and_share(resource_id: int, delete_netdisk_file: bool = False):
+def delete_resource_with_report(
+    resource_id: int,
+    delete_netdisk_file: bool = False,
+    force_delete_record: bool = False,
+):
     """
-    删除资源。
-    从数据库删除资源记录。
-    如果 delete_netdisk_file 为 True，则将 share_url / file_id 传递给 del_share 方法从物理网盘中删除。
+    删除资源并返回结构化执行报告。
+    - 当 delete_netdisk_file=True 时，先执行物理网盘删除，再删除本地数据库记录；
+    - 若物理网盘删除失败且 force_delete_record=False，默认保留数据库记录并返回真实失败原因，避免丢记录且误报成功；
+    - 若资源无 file_id，则记录 netdisk_status='skipped' 并删除本地记录。
+    返回: (success, message, report_dict)
     """
-    # 从数据库删除资源，同时获取被删除记录的 share_link 和 file_id
-    success, message, resource = delete_resource_by_id(resource_id)
-    if not success:
-        return False, message
+    ok, msg, resource = get_resource_by_id(resource_id)
+    if not ok or not resource:
+        return False, msg or "资源不存在", {
+            "id": resource_id,
+            "record_deleted": False,
+            "netdisk_requested": bool(delete_netdisk_file),
+            "netdisk_deleted": False,
+            "netdisk_status": "not_found",
+            "netdisk_error": msg or "资源不存在",
+        }
+
+    report = {
+        "id": resource_id,
+        "name": resource.get("name") or "",
+        "share_link": resource.get("share_link") or "",
+        "cloud_name": resource.get("cloud_name") or "",
+        "file_id": resource.get("file_id"),
+        "account_id": resource.get("account_id"),
+        "record_deleted": False,
+        "netdisk_requested": bool(delete_netdisk_file),
+        "netdisk_deleted": False,
+        "netdisk_status": "not_requested",
+        "netdisk_error": "",
+    }
 
     if delete_netdisk_file:
-        # 调用 del_share 处理网盘删除
+        share_data = {
+            "share_url": resource.get("share_link"),
+            "file_id": resource.get("file_id"),
+            "cloud_name": resource.get("cloud_name"),
+            "account_id": resource.get("account_id"),
+            "skip_db_delete": True,
+        }
+        clear_last_del_share_detail()
         try:
-            share_data = {
-                "share_url": resource["share_link"],
-                "file_id": resource["file_id"],
-                "cloud_name": resource.get("cloud_name"),
-                "account_id": resource.get("account_id"),
-            }
-            del_share(share_data)
-            logger.info(f"调用del_share物理删除网盘资源文件: {resource['share_link']}")
+            del_ok = bool(del_share(share_data))
+            detail = get_last_del_share_detail()
         except Exception as share_err:
             logger.error(f"调用del_share处理资源物理删除时出错: {share_err}")
+            del_ok = False
+            detail = {"status": "failed", "deleted": False, "skipped": False, "error": str(share_err)}
+
+        if detail:
+            report["netdisk_status"] = detail.get("status") or ("deleted" if del_ok else "failed")
+            report["netdisk_deleted"] = bool(detail.get("deleted"))
+            report["netdisk_error"] = detail.get("error") or ""
+        else:
+            # 兼容单测直接 mock del_share（未写入线程局部详情）的场景
+            if del_ok:
+                report["netdisk_status"] = "deleted"
+                report["netdisk_deleted"] = True
+            else:
+                report["netdisk_status"] = "failed"
+                report["netdisk_deleted"] = False
+                report["netdisk_error"] = "物理网盘删除返回失败，请检查网盘风控或凭证状态"
+
+        if not del_ok:
+            logger.warning(
+                "资源物理网盘删除失败 (ID=%s, cloud=%s, file_id=%s): %s",
+                resource_id,
+                report["cloud_name"],
+                report["file_id"],
+                report["netdisk_error"],
+            )
+            try:
+                from src.db.logs import insert_system_log
+                insert_system_log(
+                    log_type="cleanup",
+                    action="resource.delete.netdisk_failed",
+                    query_text=f"ID={resource_id} | {report['cloud_name']} | {report['file_id'] or report['share_link']}",
+                    status_code=502,
+                    error_message=report["netdisk_error"],
+                    result_count=0,
+                )
+            except Exception:
+                pass
+            if not force_delete_record:
+                return False, f"网盘物理删除失败，已保留本地记录：{report['netdisk_error']}", report
+
+    # 删除本地数据库记录
+    success, message, deleted_rec = delete_resource_by_id(resource_id)
+    if not success:
+        return False, message, report
+
+    report["record_deleted"] = True
 
     try:
         from src.db.temp_shares import mark_temp_share_deleted_by_url_or_file
-        mark_temp_share_deleted_by_url_or_file(url=resource["share_link"], file_id=resource.get("file_id"))
+        mark_temp_share_deleted_by_url_or_file(
+            url=resource.get("share_link"),
+            file_id=resource.get("file_id"),
+        )
     except Exception as temp_err:
         logger.warning(f"同步标记 temp_share 删除状态异常: {temp_err}")
 
-    return True, "资源删除成功"
+    try:
+        from src.db.logs import insert_system_log
+        insert_system_log(
+            log_type="cleanup",
+            action="resource.delete",
+            query_text=f"ID={resource_id} | {report['cloud_name']} | netdisk={report['netdisk_status']}",
+            status_code=200,
+            error_message=report["netdisk_error"] if report["netdisk_status"] == "failed" else None,
+            result_count=1,
+        )
+    except Exception:
+        pass
+
+    if not delete_netdisk_file:
+        final_msg = "已成功删除资源本地记录"
+    elif report["netdisk_status"] == "deleted":
+        final_msg = "已成功从系统及物理网盘删除资源"
+    elif report["netdisk_status"] == "skipped":
+        final_msg = "已删除资源本地记录（该资源无网盘 file_id，跳过物理网盘删除）"
+    else:
+        final_msg = f"已强制删除本地记录，但网盘物理删除失败：{report['netdisk_error']}"
+
+    return True, final_msg, report
+
+
+def delete_resource_and_share(resource_id: int, delete_netdisk_file: bool = False):
+    """
+    删除资源（兼容旧调用签名，返回 (success, message)）。
+    """
+    success, message, _ = delete_resource_with_report(
+        resource_id,
+        delete_netdisk_file=delete_netdisk_file,
+        force_delete_record=False,
+    )
+    return success, message
 

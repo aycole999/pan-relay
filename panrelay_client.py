@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import requests
 
@@ -300,3 +300,43 @@ class PanRelayClient:
     def list_accounts(self, *, cloud_name: str = "") -> Dict[str, Any]:
         params = {"cloud_name": cloud_name} if cloud_name else None
         return self._request("GET", "/api/v1/accounts", params=params)
+
+    # ==================== 删除资源与物理网盘文件（admin） ====================
+
+    def delete_resource(
+        self,
+        resource_id: int,
+        *,
+        delete_netdisk_file: bool = False,
+        force_delete_record: bool = False,
+    ) -> Dict[str, Any]:
+        params = {
+            "delete_netdisk_file": "true" if delete_netdisk_file else "false",
+            "force_delete_record": "true" if force_delete_record else "false",
+        }
+        return self._request(
+            "DELETE",
+            f"/api/v1/resources/{int(resource_id)}",
+            params=params,
+            timeout=120,
+        )
+
+    def delete_netdisk_file(
+        self,
+        cloud_name: str,
+        file_id: Union[str, List[str]],
+        *,
+        account_id: Optional[int] = None,
+        share_url: str = "",
+        clean_db_record: bool = True,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "cloud_name": cloud_name,
+            "file_id": file_id,
+            "clean_db_record": bool(clean_db_record),
+        }
+        if account_id is not None:
+            body["account_id"] = int(account_id)
+        if share_url:
+            body["share_url"] = share_url
+        return self._request("POST", "/api/v1/netdisk/delete", json_body=body, timeout=120)

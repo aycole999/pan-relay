@@ -73,6 +73,7 @@ class GuangyaPanClient(BasePanClient):
         self.raw_credential = credential
         self.access_token = ""
         self.refresh_token = ""
+        self.last_error = ""
 
         if isinstance(credential, dict):
             self.access_token = str(credential.get("access_token") or "").strip()
@@ -568,6 +569,7 @@ class GuangyaPanClient(BasePanClient):
     # ------------------------------------------------------------------
     def del_file(self, file_ids: Union[str, List[str]]) -> bool:
         """从个人光鸭云盘中批量删除文件或目录"""
+        self.last_error = ""
         if not file_ids:
             return True
         if isinstance(file_ids, str):
@@ -585,6 +587,7 @@ class GuangyaPanClient(BasePanClient):
         if res and self._ok(res):
             logger.info(f"光鸭云盘删除成功: {targets}")
             return True
+        self.last_error = f"光鸭云盘删除失败: {(res or {}).get('msg') or str(res)[:200]}"
         logger.error(f"光鸭云盘删除失败: {str(res)[:200]}")
         return False
 

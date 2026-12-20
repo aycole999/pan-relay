@@ -18,7 +18,7 @@ from src.services.link_checker import (
     STATE_LOCKED,
 )
 from src.services.temp_share_service import resolve_view_url
-from src.services.resource_service import list_resources
+from src.services.resource_service import delete_resource_with_report, list_resources
 from src.services.system_config_service import (
     get_api_mode_config,
     get_search_api_scope,
@@ -71,6 +71,8 @@ def api_status():
             "save": "/api/v1/save",
             "link_check": "/api/v1/link/check",
             "resources": "/api/v1/resources",
+            "resource_delete": "/api/v1/resources/<id>",
+            "netdisk_delete": "/api/v1/netdisk/delete",
             "metrics": "/api/v1/metrics",
             "metrics_sync": "/api/v1/metrics/sync",
             "accounts": "/api/v1/accounts",
@@ -739,6 +741,175 @@ def api_permanent_save():
     return jsonify({"success": True, "message": "持久化转存并入库成功", "data": result})
 
 
+@api_v1_bp.route("/resources/<int:resource_id>", methods=["DELETE"])
+def api_delete_resource(resource_id: int):
+    """删除资源库记录，可选同步物理删除对应网盘文件（仅限 admin 权限）。"""
+    start_time = time.time()
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    raw_netdisk = request.args.get("delete_netdisk_file", None)
+    if raw_netdisk is None:
+        delete_netdisk_file = bool(data.get("delete_netdisk_file", False))
+    else:
+        delete_netdisk_file = str(raw_netdisk).lower() in ("true", "1", "yes")
+
+    raw_force = request.args.get("force_delete_record", None)
+    if raw_force is None:
+        force_delete_record = bool(data.get("force_delete_record", False))
+    else:
+        force_delete_record = str(raw_force).lower() in ("true", "1", "yes")
+
+    success, message, report = delete_resource_with_report(
+        resource_id,
+        delete_netdisk_file=delete_netdisk_file,
+        force_delete_record=force_delete_record,
+    )
+    duration_ms = int((time.time() - start_time) * 1000)
+
+    if not success:
+        if message == "资源不存在":
+            status_code = 404
+        elif report.get("netdisk_status") == "failed":
+            status_code = 502
+        else:
+            status_code = 500
+        record_log(
+            log_type="cleanup",
+            action="api.v1.resource.delete",
+            query_text=f"ID={resource_id} [delete_netdisk={delete_netdisk_file}]",
+            status_code=status_code,
+            error_message=message,
+            duration_ms=duration_ms,
+            result_count=0,
+        )
+        return jsonify({"success": False, "message": message, "data": report}), status_code
+
+    record_log(
+        log_type="cleanup",
+        action="api.v1.resource.delete",
+        query_text=f"ID={resource_id} [netdisk={report.get('netdisk_status')}]",
+        status_code=200,
+        duration_ms=duration_ms,
+        result_count=1,
+    )
+    return jsonify({"success": True, "message": message, "data": report})
+
+
+@api_v1_bp.route("/netdisk/delete", methods=["POST"])
+def api_delete_netdisk_file():
+    """直接按网盘与 file_id/路径 物理删除网盘文件（仅限 admin 权限，适用于清理库外/孤儿网盘文件）。"""
+    start_time = time.time()
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.pan_operator import clear_last_del_share_detail, del_share, get_last_del_share_detail
+    from src.services.temp_share_service import SUPPORTED_DYNAMIC_NETDISKS
+    from src.utils.netdisk_utils import match_netdisk_link, normalize_cloud_name
+
+    raw_cloud = str(data.get("cloud_name") or data.get("netdisk_name") or "").strip()
+    share_url = str(data.get("share_url") or data.get("url") or "").strip()
+    file_id = data.get("file_id")
+    if isinstance(file_id, str):
+        file_id = file_id.strip()
+    elif isinstance(file_id, list):
+        file_id = [str(item).strip() for item in file_id if str(item).strip()]
+
+    if not file_id:
+        return jsonify({"success": False, "message": "缺少必填参数: file_id（网盘文件 ID 或百度网盘路径）"}), 400
+
+    cloud_name = normalize_cloud_name(raw_cloud) or raw_cloud
+    if not cloud_name and share_url:
+        detected = match_netdisk_link(share_url)
+        cloud_name = "" if detected == "其他" else detected
+
+    if cloud_name not in SUPPORTED_DYNAMIC_NETDISKS:
+        return jsonify({
+            "success": False,
+            "message": f"无法识别或暂不支持物理删除该网盘: {raw_cloud or cloud_name or '未指定'}",
+            "supported_cloud_names": list(SUPPORTED_DYNAMIC_NETDISKS.keys()),
+        }), 400
+
+    account_id = data.get("account_id")
+    if account_id not in (None, ""):
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 account_id 参数"}), 400
+    else:
+        account_id = None
+
+    clean_db_record = bool(data.get("clean_db_record", True))
+
+    clear_last_del_share_detail()
+    del_ok = bool(
+        del_share(
+            {
+                "cloud_name": cloud_name,
+                "file_id": file_id,
+                "account_id": account_id,
+                "share_url": share_url,
+                "skip_db_delete": not clean_db_record,
+            }
+        )
+    )
+    detail = get_last_del_share_detail() or {
+        "status": "deleted" if del_ok else "failed",
+        "deleted": del_ok,
+        "skipped": False,
+        "cloud_name": cloud_name,
+        "account_id": account_id,
+        "file_id": file_id,
+        "error": "" if del_ok else "物理网盘删除失败",
+    }
+    duration_ms = int((time.time() - start_time) * 1000)
+
+    if not del_ok:
+        err_msg = detail.get("error") or f"{cloud_name} 物理删除失败"
+        record_log(
+            log_type="cleanup",
+            action="api.v1.netdisk.delete",
+            query_text=f"{cloud_name} | {file_id}",
+            status_code=502,
+            error_message=err_msg,
+            duration_ms=duration_ms,
+            result_count=0,
+        )
+        return jsonify({"success": False, "message": err_msg, "data": detail}), 502
+
+    if clean_db_record:
+        try:
+            from src.db.temp_shares import mark_temp_share_deleted_by_url_or_file
+            mark_temp_share_deleted_by_url_or_file(
+                url=share_url or None,
+                file_id=file_id if isinstance(file_id, str) else json.dumps(file_id, ensure_ascii=False),
+            )
+        except Exception as temp_err:
+            logger.warning("api_delete_netdisk_file 同步标记 temp_share 异常: %s", temp_err)
+
+    record_log(
+        log_type="cleanup",
+        action="api.v1.netdisk.delete",
+        query_text=f"{cloud_name} | {file_id}",
+        status_code=200,
+        duration_ms=duration_ms,
+        result_count=1,
+    )
+    return jsonify({
+        "success": True,
+        "message": f"已成功从 {cloud_name} 删除目标文件/文件夹",
+        "data": detail,
+    })
+
+
 @api_v1_bp.route("/docs", methods=["GET"])
 def api_docs():
     """
@@ -846,6 +1017,29 @@ def api_docs():
                 "method": "GET",
                 "summary": "查看脱敏后的网盘账号池状态与剩余容量配额 (需 admin 权限，不返回凭据)",
                 "headers": {"Authorization": "Bearer <pr_admin_token>"},
+            },
+            {
+                "path": "/api/v1/resources/<resource_id>",
+                "method": "DELETE",
+                "summary": "删除自有资源库记录，可选同步物理删除网盘文件 (需 admin 权限；默认仅删库，网盘删除失败默认保留库记录)",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "parameters": {
+                    "delete_netdisk_file": "是否同步物理删除网盘文件 (true/false，默认 false)",
+                    "force_delete_record": "物理删除失败时是否仍强制删库 (true/false，默认 false)",
+                },
+            },
+            {
+                "path": "/api/v1/netdisk/delete",
+                "method": "POST",
+                "summary": "直接按网盘与 file_id/路径 物理删除网盘文件 (需 admin 权限，适用于清理库外/孤儿网盘文件)",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "body": {
+                    "cloud_name": "网盘名称或简称 (如 百度网盘/迅雷网盘/夸克网盘，必填)",
+                    "file_id": "网盘文件 ID、路径或列表 (百度网盘为完整路径如 /Pan-Relay分享/xxx，必填)",
+                    "account_id": "可选指定账号池 ID",
+                    "share_url": "可选关联分享链接",
+                    "clean_db_record": "是否同步清理匹配的本地记录与临时分享 (默认 true)",
+                },
             },
         ],
         "cli_and_mcp": {

@@ -169,6 +169,18 @@ def _render_metrics_sync(payload: Dict[str, Any]) -> None:
         print(f"  [警告] {err}", file=sys.stderr)
 
 
+def _render_delete_result(payload: Dict[str, Any]) -> None:
+    print(payload.get("message") or "删除完成")
+    data = payload.get("data") or {}
+    if data:
+        status = data.get("netdisk_status") or data.get("status") or ""
+        cloud = data.get("cloud_name") or ""
+        fid = data.get("file_id")
+        parts = [p for p in [f"网盘={cloud}" if cloud else "", f"物理状态={status}" if status else "", f"file_id={fid}" if fid else ""] if p]
+        if parts:
+            print("  " + " | ".join(parts))
+
+
 def _build_parser() -> argparse.ArgumentParser:
     # 共用选项父解析器，支持放在主命令前或子命令后
     common = argparse.ArgumentParser(add_help=False)
@@ -251,6 +263,19 @@ def _build_parser() -> argparse.ArgumentParser:
     mh_p = m_sub.add_parser("history", help="查看单条资源的转化历史趋势（需 metrics 权限）", parents=[common])
     mh_p.add_argument("resource_id", type=int, help="资源 ID")
     mh_p.add_argument("--limit", type=int, default=30, help="返回快照条数")
+
+    # delete-resource / delete-file
+    dr_p = subs.add_parser("delete-resource", help="删除自有资源库记录，可选同步删除物理网盘文件（需 admin 权限）", parents=[common])
+    dr_p.add_argument("resource_id", type=int, help="资源 ID")
+    dr_p.add_argument("--delete-netdisk", action="store_true", help="同步删除物理网盘中的文件/文件夹")
+    dr_p.add_argument("--force-record", action="store_true", help="即使物理网盘删除失败也强制删除本地记录")
+
+    df_p = subs.add_parser("delete-file", help="直接按网盘与 file_id/路径 删除网盘物理文件（需 admin 权限）", parents=[common])
+    df_p.add_argument("--cloud", required=True, help="网盘名称或简称（如 百度网盘、迅雷网盘、夸克网盘）")
+    df_p.add_argument("--file-id", required=True, help="网盘文件 ID 或百度网盘完整路径（如 /Pan-Relay分享/xxx）")
+    df_p.add_argument("--account-id", type=int, default=None, help="指定账号池 ID（可选）")
+    df_p.add_argument("--share-url", default="", help="关联分享链接（可选）")
+    df_p.add_argument("--keep-db", action="store_true", help="仅删物理网盘文件，不清理匹配的本地记录")
 
     return parser
 
@@ -399,6 +424,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                     as_json,
                     _render_metrics_history,
                 )
+        if args.command == "delete-resource":
+            return _emit(
+                client.delete_resource(
+                    args.resource_id,
+                    delete_netdisk_file=args.delete_netdisk,
+                    force_delete_record=args.force_record,
+                ),
+                as_json,
+                _render_delete_result,
+            )
+        if args.command == "delete-file":
+            return _emit(
+                client.delete_netdisk_file(
+                    args.cloud,
+                    args.file_id,
+                    account_id=args.account_id,
+                    share_url=args.share_url,
+                    clean_db_record=not args.keep_db,
+                ),
+                as_json,
+                _render_delete_result,
+            )
     except PanRelayAPIError as exc:
         err_payload = {"success": False, "status_code": exc.status_code, "message": exc.message}
         if as_json:

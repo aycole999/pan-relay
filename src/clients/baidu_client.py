@@ -60,6 +60,7 @@ class BaiduPanClient(BasePanClient):
         )
         self._set_cookie(credential)
         self.randsk = ""
+        self.last_error = ""
         self.bdstoken = self._get_bdstoken()
 
     def _set_cookie(self, credential: str) -> None:
@@ -297,6 +298,7 @@ class BaiduPanClient(BasePanClient):
         return True
 
     def del_file(self, file_path_list: List[str]) -> bool:
+        self.last_error = ""
         if not file_path_list:
             return True
 
@@ -343,9 +345,12 @@ class BaiduPanClient(BasePanClient):
             if errno == 2:
                 logger.warning("百度网盘文件不存在，按删除成功处理: %s", clean_paths)
                 return True
-            logger.error("百度网盘删除失败: %s (%s)", get_baidu_errno_message(errno), data)
+            err_msg = get_baidu_errno_message(errno)
+            self.last_error = f"{err_msg} (errno={errno})"
+            logger.error("百度网盘删除失败: %s (%s)", err_msg, data)
             return False
         except Exception as exc:
+            self.last_error = f"百度网盘删除请求异常: {exc}"
             logger.error("百度网盘删除请求异常: %s", exc)
             return False
 
