@@ -1553,7 +1553,7 @@ async function saveCustomAdConfig() {
     const payload = {
         enabled: isCustomAdEnabled,
         ad_share_urls: adShareUrls,
-        ad_share_url: adShareUrls.quark || adShareUrls.uc || '',
+        ad_share_url: '',
     };
 
     try {

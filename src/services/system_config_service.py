@@ -834,8 +834,17 @@ def get_ad_share_url_for_disk(disk_type: str) -> str:
     ad_urls = cfg.get("ad_share_urls") or {}
     if norm_key and norm_key in ad_urls and ad_urls[norm_key]:
         return ad_urls[norm_key].strip()
-    
-    return cfg.get("ad_share_url", "").strip()
+
+    # 仅在旧版全局 ad_share_url 确实属于目标网盘时才允许回退，防止夸克/UC 链接串台喂给百度/迅雷/阿里等其他网盘
+    legacy_url = cfg.get("ad_share_url", "").strip()
+    if legacy_url and norm_key:
+        from src.utils.netdisk_utils import match_netdisk_link
+
+        matched_cloud = match_netdisk_link(legacy_url)
+        matched_key = key_map.get(str(matched_cloud).strip().lower(), "")
+        if matched_key == norm_key:
+            return legacy_url
+    return ""
 
 
 

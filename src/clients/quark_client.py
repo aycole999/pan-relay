@@ -336,8 +336,10 @@ class QuarkPanClient(BasePanClient):
                         ad_fids_to_del.append(c_fid)
 
                 if ad_fids_to_del:
-                    self.del_file(ad_fids_to_del)
-                    logger.info("夸克网盘已清理 %d 个广告文件", len(ad_fids_to_del))
+                    if self.del_file(ad_fids_to_del):
+                        logger.info("夸克网盘已清理 %d 个广告文件", len(ad_fids_to_del))
+                    else:
+                        logger.warning("夸克网盘清理 %d 个广告文件失败: %s", len(ad_fids_to_del), self.last_error)
 
                 # 若文件夹中全部都是广告文件，或者清理后无实质有效内容
                 if len(ad_fids_to_del) >= total_count:
@@ -524,7 +526,10 @@ class QuarkPanClient(BasePanClient):
             return False
 
         try:
-            stoken = self.get_stoken(pwd_id)
+            from src.utils.netdisk_utils import extract_password_from_url
+
+            passcode = (extract_password_from_url(target_url) or "").strip()
+            stoken = self.get_stoken(pwd_id, passcode=passcode)
             if not stoken:
                 return False
             detail = self.detail(pwd_id, stoken)

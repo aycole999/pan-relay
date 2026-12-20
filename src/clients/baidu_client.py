@@ -61,6 +61,7 @@ class BaiduPanClient(BasePanClient):
         self._set_cookie(credential)
         self.randsk = ""
         self.last_error = ""
+        self._last_share_list: List[Dict[str, Any]] = []
         self.bdstoken = self._get_bdstoken()
 
     def _set_cookie(self, credential: str) -> None:
@@ -75,6 +76,8 @@ class BaiduPanClient(BasePanClient):
         self, share_url: str, to_dir: str = "/"
     ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         try:
+            from src.services.system_config_service import get_ad_filter_config
+
             surl, pwd = self._parse_share_url(share_url)
             if not surl:
                 logger.error("百度网盘链接解析失败: %s", share_url)
@@ -84,37 +87,118 @@ class BaiduPanClient(BasePanClient):
                 logger.error("百度网盘提取码验证失败: surl=%s", surl)
                 return None, None, None
 
+            self._last_share_list = []
             share_info = self._get_share_page_info(surl)
             if not share_info:
                 logger.error("百度网盘无法获取分享页面详情: surl=%s", surl)
                 return None, None, None
 
             share_id, from_uk, fs_id_list, file_names = share_info
-            target_fs_id = fs_id_list[0]
-            file_name = file_names[0]
+            ad_cfg = get_ad_filter_config()
+            ad_enabled = bool(ad_cfg.get("enabled", False))
+
+            # 1. 转存前先过滤顶层广告项，避免第 0 项刚好是广告图/txt
+            paired_items = list(zip(fs_id_list, file_names))
+            if ad_enabled:
+                clean_pairs = [
+                    (fid, fname)
+                    for fid, fname in paired_items
+                    if not is_ad_filename(fname, config=ad_cfg)
+                ]
+                skipped_top = len(paired_items) - len(clean_pairs)
+                if skipped_top > 0:
+                    logger.info("百度网盘转存前过滤 %d 个顶层广告项", skipped_top)
+                if not clean_pairs:
+                    logger.warning("百度网盘分享顶层内容全为广告，已终止转存: surl=%s", surl)
+                    return None, None, None
+                paired_items = clean_pairs
+
+            target_fs_id, file_name = paired_items[0]
+
+            # 定位顶层项的元数据（isdir / path），用于决定是否走“转存前筛选子文件”
+            target_meta: Optional[Dict[str, Any]] = None
+            for item in self._last_share_list or []:
+                if str(item.get("fs_id")) == str(target_fs_id):
+                    target_meta = item
+                    break
+            target_is_dir: Optional[bool] = (
+                bool(int(target_meta.get("isdir", 0))) if isinstance(target_meta, dict) and "isdir" in target_meta else None
+            )
+            share_item_path = (target_meta or {}).get("path") or ""
 
             if to_dir and to_dir != "/":
                 self.ensure_dir(to_dir)
 
-            trans_res, actual_to_path = self._transfer_file(share_id, from_uk, [target_fs_id], to_dir, surl=surl)
-            if not trans_res:
-                logger.error("百度网盘转存失败: %s", file_name)
-                return None, None, None
+            pre_cleaned = False
+            new_fs_id = None
+            full_path = ""
 
-            new_fs_id = trans_res if isinstance(trans_res, int) and trans_res > 1 else None
-            # 优先使用百度网盘实际转存路径（兼容 ondup=newcopy 自动重命名场景）
-            full_path = actual_to_path or (f"{to_dir.rstrip('/')}/{file_name}" if to_dir != "/" else f"/{file_name}")
+            # 2. 若开启广告过滤且顶层为文件夹，优先在转存前用 share/list 筛掉文件夹内广告，
+            #    再创建干净目录仅转存有效子文件，彻底避免落盘后调用 filemanager?opera=delete 触发 errno=132 风控
+            if ad_enabled and target_is_dir and share_item_path:
+                sub_items = self._list_share_subdir(surl, share_id, from_uk, share_item_path)
+                if sub_items:
+                    clean_sub_fs_ids = []
+                    ad_sub_names = []
+                    for sub in sub_items:
+                        s_name = str(sub.get("server_filename") or "")
+                        s_fid = sub.get("fs_id")
+                        if not s_fid:
+                            continue
+                        if is_ad_filename(s_name, config=ad_cfg):
+                            ad_sub_names.append(s_name)
+                        else:
+                            clean_sub_fs_ids.append(str(s_fid))
 
-            # 广告过滤与净化
-            if not self._clean_ad_files(full_path):
-                logger.warning("百度网盘转存内容全为广告，已删除并终止分享: %s", full_path)
-                return None, None, None
+                    if ad_sub_names and not clean_sub_fs_ids:
+                        logger.warning("百度网盘源文件夹 %s 内全部 %d 项均命中广告词，终止转存", file_name, len(ad_sub_names))
+                        return None, None, None
 
-            # 尝试植入个人自定义引流广告 (若已配置并启用)
-            try:
-                self.add_ad(full_path)
-            except Exception:
-                pass
+                    if ad_sub_names and clean_sub_fs_ids:
+                        created_path, created_fs_id = self._create_unique_dir(to_dir, file_name)
+                        if created_path:
+                            all_chunks_ok = True
+                            for i in range(0, len(clean_sub_fs_ids), 100):
+                                chunk = clean_sub_fs_ids[i : i + 100]
+                                c_res, _ = self._transfer_file(share_id, from_uk, chunk, created_path, surl=surl)
+                                if not c_res:
+                                    all_chunks_ok = False
+                                    break
+                            if all_chunks_ok:
+                                full_path = created_path
+                                new_fs_id = created_fs_id
+                                pre_cleaned = True
+                                logger.info(
+                                    "百度网盘转存前广告净化生效: 已跳过 %d 个广告文件 %s，仅转存 %d 个有效文件至 %s",
+                                    len(ad_sub_names),
+                                    ad_sub_names[:5],
+                                    len(clean_sub_fs_ids),
+                                    full_path,
+                                )
+                            else:
+                                logger.warning("百度网盘选择性转存子文件失败，回退整目录转存: %s", file_name)
+
+            if not pre_cleaned:
+                trans_res, actual_to_path = self._transfer_file(share_id, from_uk, [target_fs_id], to_dir, surl=surl)
+                if not trans_res:
+                    logger.error("百度网盘转存失败: %s", file_name)
+                    return None, None, None
+
+                new_fs_id = trans_res if isinstance(trans_res, int) and trans_res > 1 else None
+                # 优先使用百度网盘实际转存路径（兼容 ondup=newcopy 自动重命名场景）
+                full_path = actual_to_path or (f"{to_dir.rstrip('/')}/{file_name}" if to_dir != "/" else f"/{file_name}")
+
+                # 兜底：若未走转存前筛选（如 HTML 正则兜底未拿到 isdir/path），仍执行落盘后广告清理
+                if ad_enabled and not self._clean_ad_files(full_path):
+                    logger.warning("百度网盘转存内容全为广告，已删除并终止分享: %s", full_path)
+                    return None, None, None
+
+            # 3. 尝试植入个人自定义引流广告 (若已配置并启用，且目标非单文件)
+            if target_is_dir is not False:
+                try:
+                    self.add_ad(full_path)
+                except Exception as ad_exc:
+                    logger.warning("百度网盘植入自定义广告异常 (%s): %s", full_path, ad_exc)
 
             if not new_fs_id:
                 new_fs_id = self._get_file_id_by_path(full_path)
@@ -217,11 +301,12 @@ class BaiduPanClient(BasePanClient):
                 return False
             clean_target = "/" + target_path.strip("/")
 
-            # 1. 尝试常规外部分享转存方式
+            # 1. 尝试常规外部分享转存方式（推荐使用百度小号分享链接，走 share/transfer 最稳定）
             res = self._transfer_file(share_id, from_uk, [fs_id_list[0]], clean_target, surl=surl)
             trans_ok = res[0] if isinstance(res, tuple) else res
             if trans_ok:
-                logger.info("百度网盘已向目录 %s 成功转存引流文件 (surl=%s)", clean_target, surl)
+                ad_name = file_names[0] if file_names else ""
+                logger.info("百度网盘已向目录 %s 成功转存引流文件 '%s' (surl=%s)", clean_target, ad_name, surl)
                 return True
 
             # 2. 若转存失败（如属于本账号分享触发 errno: 2 '文件已存在'），降级尝试本账号同盘内部拷贝
@@ -239,6 +324,10 @@ class BaiduPanClient(BasePanClient):
                 if copy_res:
                     logger.info("百度网盘已通过内部拷贝成功植入引流文件至目录 %s", clean_target)
                     return True
+                logger.warning(
+                    "百度网盘引流植入失败（若使用了主号链接导致 filemanager 拷贝触发风控，请改用百度小号永久分享链接）: %s",
+                    target_url,
+                )
         except Exception as exc:
             logger.error("百度网盘植入自定义广告异常: %s", exc)
         return False
@@ -285,8 +374,15 @@ class BaiduPanClient(BasePanClient):
                             ad_paths_to_del.append(s_path)
 
                     if ad_paths_to_del:
-                        self.del_file(ad_paths_to_del)
-                        logger.info("百度网盘已清理 %d 个广告文件", len(ad_paths_to_del))
+                        if self.del_file(ad_paths_to_del):
+                            logger.info("百度网盘已清理 %d 个广告文件", len(ad_paths_to_del))
+                        else:
+                            logger.warning(
+                                "百度网盘清理 %d 个广告文件失败 (%s): %s",
+                                len(ad_paths_to_del),
+                                self.last_error or "未知错误",
+                                ad_paths_to_del,
+                            )
 
                     if len(ad_paths_to_del) >= total_count:
                         logger.warning("百度网盘目录 %s 内容全为广告，正在删除空目录...", clean_path)
@@ -387,6 +483,81 @@ class BaiduPanClient(BasePanClient):
             logger.error("百度网盘检查/创建目录异常: %s", exc)
             return False
 
+    def _create_unique_dir(self, parent_dir: str, dir_name: str) -> Tuple[Optional[str], Optional[int]]:
+        """在指定父目录下创建全新不重名文件夹，返回 (path, fs_id)。"""
+        clean_name = str(dir_name or "").strip().strip("/").replace("/", "_")
+        if not clean_name:
+            return None, None
+        base_parent = "/" + parent_dir.strip("/") if parent_dir and parent_dir.strip() not in ("", "/") else ""
+        candidates = [
+            f"{base_parent}/{clean_name}",
+            f"{base_parent}/{clean_name}({int(time.time()) % 10000})",
+        ]
+        for target_path in candidates:
+            try:
+                params = {
+                    "a": "commit",
+                    "channel": "chunlei",
+                    "clienttype": 0,
+                    "web": 1,
+                    "app_id": 250528,
+                    "bdstoken": self.bdstoken,
+                }
+                payload = {
+                    "path": target_path,
+                    "isdir": 1,
+                    "size": 0,
+                    "block_list": "[]",
+                    "rtype": 0,
+                }
+                data = self._request("POST", "https://pan.baidu.com/api/create", params=params, data=payload)
+                errno = (data or {}).get("errno")
+                if errno == 0:
+                    created_path = data.get("path") or target_path
+                    raw_fid = data.get("fs_id")
+                    created_fid = int(raw_fid) if raw_fid else None
+                    logger.info("百度网盘已创建净化目标目录: %s (fs_id=%s)", created_path, created_fid)
+                    return created_path, created_fid
+                if errno == -8:
+                    continue
+                logger.warning("百度网盘创建净化目录失败: %s (%s)", get_baidu_errno_message(errno), data)
+                return None, None
+            except Exception as exc:
+                logger.error("百度网盘创建净化目录异常: %s", exc)
+                return None, None
+        return None, None
+
+    def _list_share_subdir(
+        self, surl: str, share_id: str, share_uk: str, dir_path: str
+    ) -> Optional[List[Dict[str, Any]]]:
+        """在转存前通过 share/list 列出源分享文件夹内部的子文件/子目录。"""
+        if not dir_path:
+            return None
+        params = {
+            "web": "1",
+            "page": "1",
+            "num": "1000",
+            "order": "time",
+            "desc": "1",
+            "showempty": "0",
+            "shorturl": surl,
+            "shareid": share_id,
+            "uk": share_uk,
+            "dir": dir_path,
+            "root": "0",
+            "clienttype": "0",
+            "app_id": "250528",
+        }
+        try:
+            headers = {"Referer": f"https://pan.baidu.com/s/1{surl}", "Accept-Encoding": "identity"}
+            data = self._request("GET", "https://pan.baidu.com/share/list", params=params, headers=headers)
+            if isinstance(data, dict) and data.get("errno") == 0:
+                return data.get("list") or []
+            logger.debug("百度网盘 share/list 列出子目录未成功 (%s): %s", dir_path, data)
+        except Exception as exc:
+            logger.debug("百度网盘 share/list 列出子目录异常 (%s): %s", dir_path, exc)
+        return None
+
     def _get_bdstoken(self) -> str:
         try:
             data = self._request(
@@ -482,6 +653,7 @@ class BaiduPanClient(BasePanClient):
                 share_id = str(data.get("share_id") or "")
                 share_uk = str(data.get("uk") or data.get("share_uk") or "")
                 file_list = data.get("list") or []
+                self._last_share_list = file_list
                 fs_ids = [str(item["fs_id"]) for item in file_list if "fs_id" in item]
                 file_names = [item["server_filename"] for item in file_list if "server_filename" in item]
 

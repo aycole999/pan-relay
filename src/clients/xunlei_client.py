@@ -261,16 +261,18 @@ class XunleiPanClient(BasePanClient):
             logger.error("迅雷网盘未解析出转存后的文件 ID (task params: %s)", params_obj)
             return None, None, None
 
-        # 尝试植入个人自定义引流广告 (若已配置并启用)
-        for fid in trace_file_ids:
-            try:
-                self.add_ad(fid)
-            except Exception:
-                pass
-
+        # 先执行广告文件净化（支持文件夹内部子文件扫描清理），再植入个人引流广告，避免误删自身引流文件
         cleaned_file_ids = self._clean_ad_files_and_folders(trace_file_ids)
         if not cleaned_file_ids:
-            cleaned_file_ids = trace_file_ids
+            logger.warning("迅雷网盘转存内容经广告净化后无剩余有效文件，已终止创建分享")
+            return None, None, None
+
+        # 尝试植入个人自定义引流广告 (若已配置并启用，仅向文件夹植入)
+        for fid in cleaned_file_ids:
+            try:
+                self.add_ad(fid)
+            except Exception as exc:
+                logger.warning("迅雷网盘植入自定义广告异常 (fid=%s): %s", fid, exc)
 
         # 5. 创建站长专属新分享链接 (POST /drive/v1/share)
         share_title = detail.get("title") or detail.get("share_name") or (files[0].get("name") if files else "云盘资源分享")
@@ -354,34 +356,225 @@ class XunleiPanClient(BasePanClient):
             self.last_error = "; ".join(errors)
         return success_count == len(normalized_ids)
 
-    def _clean_ad_files_and_folders(self, file_ids: List[str]) -> List[str]:
-        """扫描迅雷网盘转存后的文件，智能清理广告/引流文件"""
+    def _list_folder_children(self, folder_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        """列出迅雷网盘指定文件夹下的活跃子文件/子目录（排除回收站项）。"""
+        res = self._request_pan(
+            "GET",
+            "https://api-pan.xunlei.com/drive/v1/files",
+            params={
+                "parent_id": folder_id,
+                "limit": limit,
+                "filters": '{"trashed":{"eq":false}}',
+            },
+            action="GET:/drive/v1/files",
+        )
+        return (res or {}).get("files") or []
+
+    def _clean_folder_ads_recursive(
+        self, folder_id: str, ad_cfg: Dict[str, Any], depth: int = 1, max_depth: int = 2
+    ) -> Tuple[int, bool]:
+        """递归扫描迅雷文件夹内部子文件/子目录并清理广告，返回 (清理数量, 目录是否因全为广告而变空)。"""
         from src.services.ad_filter_service import is_ad_filename
+
+        children = self._list_folder_children(folder_id)
+        if not children:
+            return 0, False
+
+        ad_child_ids: List[str] = []
+        remaining_count = 0
+        deleted_total = 0
+
+        for child in children:
+            cid = str(child.get("id") or "").strip()
+            cname = str(child.get("name") or "")
+            ckind = str(child.get("kind") or "")
+            if not cid:
+                continue
+            if cname and is_ad_filename(cname, config=ad_cfg):
+                logger.info("迅雷网盘检测到目录内广告文件，标记清理: %s (fid=%s, parent=%s)", cname, cid, folder_id)
+                ad_child_ids.append(cid)
+            elif ckind == "drive#folder" and depth < max_depth:
+                sub_del, sub_empty = self._clean_folder_ads_recursive(
+                    cid, ad_cfg, depth=depth + 1, max_depth=max_depth
+                )
+                deleted_total += sub_del
+                if sub_empty:
+                    logger.info("迅雷网盘子目录 %s 内容全为广告，一并清理 (fid=%s)", cname, cid)
+                    ad_child_ids.append(cid)
+                else:
+                    remaining_count += 1
+            else:
+                remaining_count += 1
+
+        if ad_child_ids:
+            del_ok = self.del_file(ad_child_ids)
+            if del_ok:
+                deleted_total += len(ad_child_ids)
+                logger.info("迅雷网盘已在目录 %s 内清理 %d 项广告文件", folder_id, len(ad_child_ids))
+            else:
+                logger.warning("迅雷网盘清理目录 %s 内广告文件失败: %s", folder_id, self.last_error or "未知原因")
+
+        return deleted_total, (remaining_count == 0 and len(ad_child_ids) > 0)
+
+    def _clean_ad_files_and_folders(self, file_ids: List[str], max_depth: int = 2) -> List[str]:
+        """扫描迅雷网盘转存后的顶层项与文件夹内部子文件，智能清理广告/引流文件。"""
+        from src.services.ad_filter_service import is_ad_filename
+        from src.services.system_config_service import get_ad_filter_config
+
+        ad_cfg = get_ad_filter_config()
+        if not ad_cfg.get("enabled", False):
+            return list(file_ids)
 
         valid_ids: List[str] = []
         ad_ids: List[str] = []
+        sub_cleaned_total = 0
 
         for fid in file_ids:
             try:
-                info = self._request_pan("GET", f"https://api-pan.xunlei.com/drive/v1/files/{fid}", action=f"GET:/drive/v1/files/{fid}")
+                info = self._request_pan(
+                    "GET",
+                    f"https://api-pan.xunlei.com/drive/v1/files/{fid}",
+                    action=f"GET:/drive/v1/files/{fid}",
+                )
                 name = (info or {}).get("name") or ""
-                if name and is_ad_filename(name):
-                    logger.info("迅雷网盘转存项命中广告关键词，标记清理: %s (fid=%s)", name, fid)
+                kind = (info or {}).get("kind") or ""
+                if name and is_ad_filename(name, config=ad_cfg):
+                    logger.info("迅雷网盘转存顶层项命中广告关键词，标记清理: %s (fid=%s)", name, fid)
                     ad_ids.append(fid)
-                else:
-                    valid_ids.append(fid)
+                    continue
+
+                if kind == "drive#folder":
+                    sub_del, became_empty = self._clean_folder_ads_recursive(fid, ad_cfg, depth=1, max_depth=max_depth)
+                    sub_cleaned_total += sub_del
+                    if became_empty:
+                        logger.warning("迅雷网盘目录 %s (%s) 内容全为广告，准备删除空目录", name, fid)
+                        ad_ids.append(fid)
+                        continue
+
+                valid_ids.append(fid)
             except Exception as exc:
                 logger.warning("迅雷网盘检测文件信息异常 (fid=%s): %s", fid, exc)
                 valid_ids.append(fid)
 
+        top_deleted = 0
         if ad_ids:
             try:
-                self.del_file(ad_ids)
-                logger.info("迅雷网盘已清理广告文件 %d 项: %s", len(ad_ids), ad_ids)
+                if self.del_file(ad_ids):
+                    top_deleted = len(ad_ids)
+                    logger.info("迅雷网盘已清理顶层广告/空目录 %d 项: %s", len(ad_ids), ad_ids)
+                else:
+                    logger.warning("迅雷网盘清理顶层广告文件失败: %s", self.last_error or "未知原因")
             except Exception as exc:
-                logger.error("迅雷网盘清理广告文件失败: %s", exc)
+                logger.error("迅雷网盘清理顶层广告文件异常: %s", exc)
+
+        total_cleaned = top_deleted + sub_cleaned_total
+        if total_cleaned > 0:
+            logger.info("迅雷网盘广告净化完成: 共清理 %d 项广告文件/目录", total_cleaned)
 
         return valid_ids
+
+    def add_ad(self, target_dir_id: str, ad_share_url: Optional[str] = None) -> bool:
+        """向迅雷网盘指定的转存文件夹植入个人自定义引流文件（需配置其他迅雷小号的永久分享链接）。"""
+        target_url = (ad_share_url or "").strip()
+        if not target_url:
+            from src.services.system_config_service import get_ad_share_url_for_disk
+            target_url = get_ad_share_url_for_disk("xunlei")
+        if not target_url:
+            return False
+
+        share_id, pwd = self._parse_share_url(target_url)
+        if not share_id:
+            logger.warning("迅雷网盘广告植入链接无效: %s", target_url)
+            return False
+
+        try:
+            # 仅向文件夹植入，跳过单个文件（避免服务端报错）
+            if target_dir_id:
+                target_info = self._request_pan(
+                    "GET",
+                    f"https://api-pan.xunlei.com/drive/v1/files/{target_dir_id}",
+                    action=f"GET:/drive/v1/files/{target_dir_id}",
+                )
+                target_kind = (target_info or {}).get("kind") or ""
+                if target_kind and target_kind != "drive#folder":
+                    logger.info("迅雷网盘目标 %s 非文件夹 (%s)，跳过引流植入", target_dir_id, target_kind)
+                    return False
+
+            detail = self._request_pan(
+                "GET",
+                "https://api-pan.xunlei.com/drive/v1/share",
+                params={
+                    "share_id": share_id,
+                    "pass_code": pwd,
+                    "limit": 20,
+                    "pass_code_token": "",
+                    "page_token": "",
+                    "thumbnail_size": "SIZE_SMALL",
+                },
+                action="GET:/drive/v1/share",
+            )
+            if not detail or detail.get("error_code"):
+                err_msg = (detail or {}).get("error_description") or (detail or {}).get("error_code") or "获取分享详情失败"
+                logger.warning("迅雷网盘引流链接解析失败 (share_id=%s): %s", share_id, err_msg)
+                return False
+
+            share_status = detail.get("share_status")
+            if share_status and share_status != "OK":
+                logger.warning("迅雷网盘引流链接状态异常 (share_id=%s): %s", share_id, share_status)
+                return False
+
+            ad_files = detail.get("files") or []
+            pass_code_token = detail.get("pass_code_token") or ""
+            if not ad_files or not pass_code_token:
+                logger.warning("迅雷网盘引流链接缺少可转存文件或 pass_code_token (share_id=%s)", share_id)
+                return False
+
+            first_item = ad_files[0]
+            first_fid = str(first_item.get("id") or "").strip()
+            first_name = str(first_item.get("name") or "")
+            if not first_fid:
+                return False
+
+            restore_res = self._request_pan(
+                "POST",
+                "https://api-pan.xunlei.com/drive/v1/share/restore",
+                payload={
+                    "parent_id": target_dir_id or "",
+                    "share_id": share_id,
+                    "pass_code_token": pass_code_token,
+                    "ancestor_ids": [],
+                    "specify_parent_id": True,
+                    "file_ids": [first_fid],
+                },
+                action="POST:/drive/v1/share/restore",
+            )
+            if not restore_res or restore_res.get("error_code"):
+                err_msg = (restore_res or {}).get("error_description") or (restore_res or {}).get("error_code") or "转存引流文件失败"
+                logger.warning(
+                    "迅雷网盘植入引流文件失败 (share_id=%s, 若使用主号链接请改为其他迅雷小号分享): %s",
+                    share_id,
+                    err_msg,
+                )
+                return False
+
+            task_id = restore_res.get("restore_task_id")
+            if task_id:
+                task_res = self._wait_task(task_id, retries=15)
+                if not task_res:
+                    logger.warning("迅雷网盘植入引流文件任务超时 (task_id=%s)", task_id)
+                    return False
+                p_val = task_res.get("progress")
+                s_val = str(task_res.get("status") or "").upper()
+                ph_val = str(task_res.get("phase") or "").upper()
+                if not (p_val == 100 or str(p_val) == "100" or "COMPLETE" in s_val or "COMPLETE" in ph_val or "SUCCESS" in s_val):
+                    logger.warning("迅雷网盘植入引流文件任务未完成 (task_id=%s): %s", task_id, task_res.get("message"))
+                    return False
+
+            logger.info("迅雷网盘已向目录 %s 成功植入引流文件 '%s' (share_id=%s)", target_dir_id, first_name, share_id)
+            return True
+        except Exception as exc:
+            logger.error("迅雷网盘植入自定义广告异常: %s", exc)
+            return False
 
     def get_or_create_dir(self, dir_name: str, parent_id: str = "") -> str:
         """获取或创建迅雷网盘目标目录"""

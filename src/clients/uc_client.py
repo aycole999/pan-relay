@@ -256,7 +256,7 @@ class UcPanClient(BasePanClient):
         if not target_url:
             return False
 
-        pwd_id = self._extract_pwd_id(target_url)
+        pwd_id, passcode = self._parse_share_url(target_url)
         if not pwd_id:
             logger.warning("UC 网盘广告植入链接无效: %s", target_url)
             return False
@@ -265,7 +265,7 @@ class UcPanClient(BasePanClient):
             stoken_data = self._request(
                 "POST",
                 "https://pc-api.uc.cn/1/clouddrive/share/sharepage/v2/detail",
-                {"passcode": "", "pwd_id": pwd_id},
+                {"passcode": passcode, "pwd_id": pwd_id},
                 params={"pr": "UCBrowser", "fr": "pc"},
             )
             stoken = ((stoken_data.get("data") or {}).get("token_info") or {}).get("stoken", "")

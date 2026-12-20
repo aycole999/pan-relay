@@ -106,6 +106,7 @@ class GuangyaPanClient(BasePanClient):
 
         # 目录路径 -> fileId 缓存，键为 (父目录 fileId, 目录名)
         self._dir_id_cache: Dict[Tuple[str, str], str] = {}
+        self._last_restored_items: Dict[str, Dict[str, Any]] = {}
 
         self.session = requests.Session()
         self.session.headers.update({
@@ -443,6 +444,7 @@ class GuangyaPanClient(BasePanClient):
 
         after_ids = {str(i.get("fileId")): i for i in self._list_dir(parent)}
         new_ids = [fid for fid in after_ids if fid not in before_ids]
+        self._last_restored_items = {fid: after_ids[fid] for fid in new_ids}
         logger.info(f"光鸭云盘转存成功，新增文件 {len(new_ids)} 项")
         return new_ids
 
@@ -508,11 +510,14 @@ class GuangyaPanClient(BasePanClient):
         if not saved_ids:
             return None, None, None
 
-        # 植入自定义引流文件（如已配置）
-        try:
-            self.add_ad(parent)
-        except Exception as exc:
-            logger.debug(f"光鸭云盘植入引流文件跳过: {exc}")
+        # 植入自定义引流文件到刚转存成功的文件夹内部（避免塞入外层总目录导致分享链接看不到）
+        for saved_fid in saved_ids:
+            item_meta = (self._last_restored_items or {}).get(saved_fid) or {}
+            if item_meta.get("dirType") == 1:
+                try:
+                    self.add_ad(saved_fid)
+                except Exception as exc:
+                    logger.debug(f"光鸭云盘植入引流文件跳过: {exc}")
 
         res = self._request_api(
             "POST", "/userres/v1/share_file",

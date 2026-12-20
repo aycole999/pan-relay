@@ -155,17 +155,18 @@ class AliyunPanClient(BasePanClient):
             logger.error("阿里云盘未返回转存后的 file_id")
             return None, None, None
 
-        # 尝试植入个人自定义引流广告 (若已配置并启用)
-        for fid in new_file_ids:
-            try:
-                self.add_ad(fid)
-            except Exception:
-                pass
-
-        # 广告过滤与净化
+        # 先执行广告过滤与净化（含文件夹内部子文件），再植入个人自定义引流广告，避免误删自身引流文件
         cleaned_file_ids = self._clean_ad_files_and_folders(new_file_ids)
         if not cleaned_file_ids:
-            cleaned_file_ids = new_file_ids
+            logger.warning("阿里云盘转存内容经广告净化后无剩余有效文件，终止分享")
+            return None, None, None
+
+        # 尝试植入个人自定义引流广告 (若已配置并启用)
+        for fid in cleaned_file_ids:
+            try:
+                self.add_ad(fid)
+            except Exception as exc:
+                logger.warning("阿里云盘植入自定义广告异常 (fid=%s): %s", fid, exc)
 
         share_result = self._request(
             "POST",
@@ -186,8 +187,13 @@ class AliyunPanClient(BasePanClient):
         return json.dumps(cleaned_file_ids, ensure_ascii=False), title, share_url_new
 
     def _clean_ad_files_and_folders(self, file_ids: List[str]) -> List[str]:
-        """扫描阿里云盘转存后的文件，智能清理广告/引流文件"""
+        """扫描阿里云盘转存后的顶层项与文件夹内部子文件，智能清理广告/引流文件。"""
         from src.services.ad_filter_service import is_ad_filename
+        from src.services.system_config_service import get_ad_filter_config
+
+        ad_cfg = get_ad_filter_config()
+        if not ad_cfg.get("enabled", False):
+            return list(file_ids)
 
         valid_ids: List[str] = []
         ad_ids: List[str] = []
@@ -200,19 +206,45 @@ class AliyunPanClient(BasePanClient):
                     {"drive_id": self.drive_id, "file_id": fid},
                 )
                 name = (info or {}).get("name") or ""
-                if name and is_ad_filename(name):
+                item_type = (info or {}).get("type") or ""
+                if name and is_ad_filename(name, config=ad_cfg):
                     logger.info("阿里云盘转存项命中广告关键词，标记清理: %s (fid=%s)", name, fid)
                     ad_ids.append(fid)
-                else:
-                    valid_ids.append(fid)
+                    continue
+
+                if item_type == "folder":
+                    list_res = self._request(
+                        "POST",
+                        "https://api.aliyundrive.com/adrive/v3/file/list",
+                        {"drive_id": self.drive_id, "parent_file_id": fid, "limit": 100},
+                    )
+                    children = (list_res or {}).get("items") or []
+                    child_ad_ids = [
+                        str(ch.get("file_id"))
+                        for ch in children
+                        if ch.get("file_id") and is_ad_filename(ch.get("name", ""), config=ad_cfg)
+                    ]
+                    if child_ad_ids:
+                        if self.del_file(child_ad_ids):
+                            logger.info("阿里云盘已在目录 %s 内清理 %d 项广告文件", fid, len(child_ad_ids))
+                        else:
+                            logger.warning("阿里云盘清理目录 %s 内广告文件失败: %s", fid, self.last_error)
+                        if len(child_ad_ids) >= len(children):
+                            logger.warning("阿里云盘目录 %s 内容全为广告，准备删除空目录", fid)
+                            ad_ids.append(fid)
+                            continue
+
+                valid_ids.append(fid)
             except Exception as exc:
                 logger.warning("阿里云盘检测文件信息异常 (fid=%s): %s", fid, exc)
                 valid_ids.append(fid)
 
         if ad_ids:
             try:
-                self.del_file(ad_ids)
-                logger.info("阿里云盘已清理广告文件 %d 项: %s", len(ad_ids), ad_ids)
+                if self.del_file(ad_ids):
+                    logger.info("阿里云盘已清理顶层广告/空目录 %d 项: %s", len(ad_ids), ad_ids)
+                else:
+                    logger.warning("阿里云盘清理广告文件失败: %s", self.last_error)
             except Exception as exc:
                 logger.error("阿里云盘清理广告文件失败: %s", exc)
 
@@ -228,24 +260,30 @@ class AliyunPanClient(BasePanClient):
         if not target_url:
             return False
 
-        share_id = self._extract_share_id(target_url)
+        share_id, pwd, _ = self._parse_share_url(target_url)
         if not share_id:
             logger.warning("阿里云盘广告植入链接无效: %s", target_url)
             return False
 
         try:
+            anon_payload: Dict[str, Any] = {"share_id": share_id}
+            if pwd:
+                anon_payload["share_pwd"] = pwd
             share_info = self._post_anonymous(
                 "https://api.aliyundrive.com/adrive/v3/share_link/get_share_by_anonymous",
-                {"share_id": share_id},
+                anon_payload,
             )
             file_infos = (share_info or {}).get("file_infos") or []
             if not file_infos:
                 return False
 
+            token_payload: Dict[str, Any] = {"share_id": share_id}
+            if pwd:
+                token_payload["share_pwd"] = pwd
             token_data = self._request(
                 "POST",
                 "https://api.aliyundrive.com/v2/share_link/get_share_token",
-                {"share_id": share_id},
+                token_payload,
             )
             share_token = (token_data or {}).get("share_token")
             if not share_token:

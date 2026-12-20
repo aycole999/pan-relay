@@ -247,12 +247,12 @@
                                                 class="fas fa-paw"></i></span>
                                         <span class="font-medium text-xs text-slate-800 shrink-0">百度网盘</span>
                                         <span
-                                            class="text-[9px] px-1 py-0.5 rounded bg-emerald-50 text-emerald-600 border border-emerald-200 shrink-0 font-normal">本账号</span>
+                                            class="text-[9px] px-1 py-0.5 rounded bg-amber-50 text-amber-600 border border-amber-200 shrink-0 font-normal" title="推荐使用小号永久分享链接以规避机房 IP 同盘拷贝风控">推荐小号</span>
                                     </div>
                                     <div class="flex-1 min-w-0">
                                         <input type="text" id="customAdBaiduUrl"
                                             class="form-control form-control-sm text-xs font-mono"
-                                            placeholder="可填本账号或小号分享: https://pan.baidu.com/s/xxxxxx?pwd=xxxx">
+                                            placeholder="推荐填百度小号永久分享: https://pan.baidu.com/s/xxxxxx?pwd=xxxx">
                                     </div>
                                 </div>
 
@@ -617,5 +617,5 @@
     {% block scripts %}
     {{ super() }}
     <script src="{{ url_for('static', filename='js/utils.js') }}?v=2.1.5"></script>
-    <script src="{{ url_for('static', filename='js/system_config.js') }}?v=2.2.0"></script>
+    <script src="{{ url_for('static', filename='js/system_config.js') }}?v=2.2.1"></script>
     {% endblock %}
