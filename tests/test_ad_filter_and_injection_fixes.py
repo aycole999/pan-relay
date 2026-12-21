@@ -216,5 +216,216 @@ class TestAdFilterAndInjectionFixes(unittest.TestCase):
         self.assertEqual(mock_ali_req.call_args_list[0].args[2]["share_pwd"], "7766")
 
 
+class TestAdConfigApiCliMcpAndBranding(unittest.TestCase):
+    """验证广告净化/自定义引流开放到 API v1、CLI、MCP，以及 AY云盘搜 品牌默认配置。"""
+
+    def setUp(self):
+        import tempfile
+        import src.db.connection as conn_mod
+        from src.db.api_tokens import create_api_token
+
+        self.tmpdir = tempfile.mkdtemp(prefix="pan_relay_ad_mcp_")
+        self.db_path = os.path.join(self.tmpdir, "test_ad_mcp.db")
+        self.db_patcher = patch("src.db.connection.SQLITE_DB_PATH", self.db_path)
+        self.seed_patcher = patch("src.services.system_config_service.init_default_search_sources", lambda: None)
+        self.db_patcher.start()
+        self.seed_patcher.start()
+        conn_mod._db_initialized = False
+        conn_mod.init_sqlite_db()
+
+        import app as app_mod
+        self.client = app_mod.app.test_client()
+        self.search_token = create_api_token("readonly-search", ["search"])["token"]
+        self.admin_token = create_api_token("site-admin", ["search", "transfer", "metrics", "admin"])["token"]
+
+    def tearDown(self):
+        import shutil
+        import src.db.connection as conn_mod
+
+        self.seed_patcher.stop()
+        self.db_patcher.stop()
+        conn_mod._db_initialized = False
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_branding_defaults_and_status_endpoints(self):
+        from src.services.system_config_service import get_site_name
+
+        self.assertEqual(get_site_name(), "AY云盘搜")
+        resp_login = self.client.get("/login")
+        self.assertEqual(resp_login.status_code, 200)
+        login_html = resp_login.get_data(as_text=True)
+        self.assertIn("AY云盘搜", login_html)
+        self.assertIn("search_logo.png?v=2", login_html)
+
+        resp_status = self.client.get("/api/v1/status")
+        self.assertEqual(resp_status.status_code, 200)
+        endpoints = resp_status.get_json()["endpoints"]
+        self.assertEqual(endpoints["ad_filter_config"], "/api/v1/ad-filter-config")
+        self.assertEqual(endpoints["custom_ad_injection_config"], "/api/v1/custom-ad-injection-config")
+
+    def test_ad_filter_config_api_v1_auth_and_incremental_updates(self):
+        # 1) 未带令牌 -> 401；非 admin 令牌 -> 403
+        self.assertEqual(self.client.get("/api/v1/ad-filter-config").status_code, 401)
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/ad-filter-config",
+                headers={"Authorization": f"Bearer {self.search_token}"},
+            ).status_code,
+            403,
+        )
+
+        admin_headers = {"Authorization": f"Bearer {self.admin_token}"}
+        # 2) 开启并增量添加关键词
+        resp_put = self.client.put(
+            "/api/v1/ad-filter-config",
+            headers=admin_headers,
+            json={"enabled": True, "add_keywords": ["扫码进群", "广告测试词"], "title_filter_mode": "strict"},
+        )
+        self.assertEqual(resp_put.status_code, 200)
+        data = resp_put.get_json()["data"]
+        self.assertTrue(data["enabled"])
+        self.assertEqual(data["title_filter_mode"], "strict")
+        self.assertIn("扫码进群", data["keywords"])
+        self.assertIn("广告测试词", data["keywords"])
+
+        # 3) 增量移除单个关键词，其他配置保持不变
+        resp_rm = self.client.put(
+            "/api/v1/ad-filter-config",
+            headers=admin_headers,
+            json={"remove_keywords": ["广告测试词"]},
+        )
+        self.assertEqual(resp_rm.status_code, 200)
+        data2 = resp_rm.get_json()["data"]
+        self.assertTrue(data2["enabled"])
+        self.assertEqual(data2["title_filter_mode"], "strict")
+        self.assertIn("扫码进群", data2["keywords"])
+        self.assertNotIn("广告测试词", data2["keywords"])
+
+        # 4) 非法模式 -> 400
+        resp_bad = self.client.put(
+            "/api/v1/ad-filter-config",
+            headers=admin_headers,
+            json={"title_filter_mode": "invalid_mode"},
+        )
+        self.assertEqual(resp_bad.status_code, 400)
+
+    def test_custom_ad_config_api_v1_partial_update_and_cross_drive_guard(self):
+        self.assertEqual(self.client.get("/api/v1/custom-ad-injection-config").status_code, 401)
+        admin_headers = {"Authorization": f"Bearer {self.admin_token}"}
+
+        # 1) 使用中文网盘别名写入百度广告链接并开启开关
+        r1 = self.client.put(
+            "/api/v1/custom-ad-injection-config",
+            headers=admin_headers,
+            json={
+                "enabled": True,
+                "cloud_name": "百度网盘",
+                "ad_share_url": "https://pan.baidu.com/s/1BaiduAdDemo?pwd=8888",
+            },
+        )
+        self.assertEqual(r1.status_code, 200)
+        d1 = r1.get_json()["data"]
+        self.assertTrue(d1["enabled"])
+        self.assertEqual(d1["ad_share_urls"]["baidu"], "https://pan.baidu.com/s/1BaiduAdDemo?pwd=8888")
+
+        # 2) 单独写入迅雷链接，不能覆盖已设置的百度链接
+        r2 = self.client.put(
+            "/api/v1/custom-ad-injection-config",
+            headers=admin_headers,
+            json={"ad_share_urls": {"迅雷网盘": "https://pan.xunlei.com/s/VXunleiAdDemo?pwd=6666"}},
+        )
+        self.assertEqual(r2.status_code, 200)
+        d2 = r2.get_json()["data"]
+        self.assertEqual(d2["ad_share_urls"]["baidu"], "https://pan.baidu.com/s/1BaiduAdDemo?pwd=8888")
+        self.assertEqual(d2["ad_share_urls"]["xunlei"], "https://pan.xunlei.com/s/VXunleiAdDemo?pwd=6666")
+
+        # 3) 跨盘链接误填防呆：把夸克链接塞到百度槽位必须被 400 拦截
+        r_cross = self.client.put(
+            "/api/v1/custom-ad-injection-config",
+            headers=admin_headers,
+            json={"cloud_name": "baidu", "ad_share_url": "https://pan.quark.cn/s/wrongslot123"},
+        )
+        self.assertEqual(r_cross.status_code, 400)
+        self.assertIn("跨盘串台", r_cross.get_json()["message"])
+
+        # 4) 清空百度链接但保留迅雷
+        r_clear = self.client.put(
+            "/api/v1/custom-ad-injection-config",
+            headers=admin_headers,
+            json={"cloud_name": "baidu", "ad_share_url": ""},
+        )
+        self.assertEqual(r_clear.status_code, 200)
+        d3 = r_clear.get_json()["data"]
+        self.assertEqual(d3["ad_share_urls"]["baidu"], "")
+        self.assertEqual(d3["ad_share_urls"]["xunlei"], "https://pan.xunlei.com/s/VXunleiAdDemo?pwd=6666")
+
+    def test_mcp_and_cli_ad_config_tools(self):
+        import io
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        import panrelay_client
+        import panrelay_cli
+        import panrelay_mcp
+
+        server = panrelay_mcp.build_mcp_server(
+            base_url="http://127.0.0.1:5004",
+            default_token="pr_owner_secret",
+            require_request_token=True,
+        )
+        empty_ctx = SimpleNamespace(headers={})
+        admin_ctx = SimpleNamespace(headers={"Authorization": "Bearer pr_caller_admin"})
+
+        captured = {}
+
+        def _fake_update_ad(self, **kwargs):
+            captured["token"] = self.token
+            captured["kwargs"] = kwargs
+            return {"success": True, "data": {"enabled": True, "ad_share_urls": {"baidu": "https://pan.baidu.com/s/1abc"}}}
+
+        with patch.object(panrelay_client.PanRelayClient, "update_custom_ad_config", _fake_update_ad):
+            fn = server._tool_manager.get_tool("pan_update_custom_ad_config").fn
+            unauth = fn(enabled=True, cloud_name="baidu", ad_share_url="https://pan.baidu.com/s/1abc", ctx=empty_ctx)
+            self.assertFalse(unauth["success"])
+            self.assertEqual(unauth["status_code"], 401)
+            self.assertNotIn("token", captured)
+
+            authed = fn(enabled=True, cloud_name="baidu", ad_share_url="https://pan.baidu.com/s/1abc", ctx=admin_ctx)
+            self.assertTrue(authed["success"])
+            self.assertEqual(captured["token"], "pr_caller_admin")
+            self.assertEqual(captured["kwargs"]["cloud_name"], "baidu")
+
+        # CLI ad-filter set & custom-ad set
+        buf = io.StringIO()
+        with patch.object(
+            panrelay_client.PanRelayClient,
+            "update_ad_filter_config",
+            return_value={"success": True, "data": {"enabled": True, "keywords": ["测试词"], "title_filter_mode": "loose"}},
+        ) as mock_cli_af:
+            with redirect_stdout(buf):
+                rc = panrelay_cli.main(["ad-filter", "set", "--enable", "--add", "测试词", "--json"])
+        self.assertEqual(rc, 0)
+        mock_cli_af.assert_called_once_with(
+            enabled=True, keywords=None, add_keywords=["测试词"], remove_keywords=None, title_filter_mode=None
+        )
+
+        buf2 = io.StringIO()
+        with patch.object(
+            panrelay_client.PanRelayClient,
+            "update_custom_ad_config",
+            return_value={"success": True, "data": {"enabled": True, "ad_share_urls": {"baidu": "https://pan.baidu.com/s/1xxx"}}},
+        ) as mock_cli_ca:
+            with redirect_stdout(buf2):
+                rc2 = panrelay_cli.main([
+                    "custom-ad", "set", "--enable",
+                    "--cloud", "百度网盘",
+                    "--share-url", "https://pan.baidu.com/s/1xxx",
+                    "--json",
+                ])
+        self.assertEqual(rc2, 0)
+        mock_cli_ca.assert_called_once_with(
+            enabled=True, cloud_name="百度网盘", ad_share_url="https://pan.baidu.com/s/1xxx"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

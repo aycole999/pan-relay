@@ -69,12 +69,22 @@ def _render_accounts(payload: Dict[str, Any]) -> None:
         return
     for acc in accounts:
         state = "正常" if (acc.get("is_active") and acc.get("is_valid")) else ("已停用" if not acc.get("is_active") else "凭证异常")
+        role_tag = "引流小号" if acc.get("account_role") == "ad_source" else "主转存"
         total = _fmt_bytes(acc.get("total_space_bytes"))
         left = _fmt_bytes(acc.get("left_space_bytes"))
+        reason = f" | 原因: {acc['invalid_reason']}" if (not acc.get("is_valid") and acc.get("invalid_reason")) else ""
         print(
-            f"#{acc['id']} [{acc['cloud_name']}] {acc['account_name'] or acc['username'] or '-'} "
-            f"| {state} | 剩余 {left} / 总计 {total}"
+            f"#{acc['id']} [{acc['cloud_name']}/{role_tag}] {acc['account_name'] or acc['username'] or '-'} "
+            f"| {state} | 优先级 {acc.get('priority', 0)} | 剩余 {left} / 总计 {total}{reason}"
         )
+
+
+def _render_account_mutation(payload: Dict[str, Any]) -> None:
+    print(payload.get("message") or "操作完成")
+    data = payload.get("data") or {}
+    acc = data.get("account")
+    if isinstance(acc, dict) and acc.get("id"):
+        _render_accounts({"data": {"accounts": [acc]}})
 
 
 def _render_search(payload: Dict[str, Any]) -> None:
@@ -181,6 +191,48 @@ def _render_delete_result(payload: Dict[str, Any]) -> None:
             print("  " + " | ".join(parts))
 
 
+def _render_ad_filter_config(payload: Dict[str, Any]) -> None:
+    cfg = payload.get("data") or {}
+    kws = cfg.get("keywords") or []
+    print(
+        f"广告文件净化: {'开启' if cfg.get('enabled') else '关闭'} | "
+        f"标题匹配模式: {cfg.get('title_filter_mode', 'loose')} | 关键词数: {len(kws)}"
+    )
+    if kws:
+        print("  关键词: " + ", ".join(kws))
+
+
+def _render_custom_ad_config(payload: Dict[str, Any]) -> None:
+    cfg = payload.get("data") or {}
+    urls = cfg.get("ad_share_urls") or {}
+    print(f"自定义引流广告植入: {'开启' if cfg.get('enabled') else '关闭'}")
+    for disk, link in urls.items():
+        print(f"  - {disk}: {link or '(未配置)'}")
+
+
+def _render_ad_packages(payload: Dict[str, Any]) -> None:
+    data = payload.get("data") or {}
+    pkgs = data.get("packages") or []
+    print(f"本地引流素材包（共 {len(pkgs)} 个）：")
+    for p in pkgs:
+        mark = " [默认]" if p.get("is_default") else ""
+        files = [f["name"] for f in (p.get("files") or [])]
+        print(f"  #{p['id']} {p['name']}{mark} | 文件({len(files)}): {', '.join(files) or '(空)'}")
+    accs = data.get("ad_source_accounts") or []
+    if accs:
+        print("引流专用小号状态:")
+        for a in accs:
+            print(f"  - {a['cloud_name']}: {'就绪' if a['ready'] else '未就绪'} ({a['ready_count']} 个可用小号) | 当前链接: {a.get('current_ad_share_url') or '(未配置)'}")
+
+
+def _render_publish_result(payload: Dict[str, Any]) -> None:
+    print(payload.get("message") or "发布完成")
+    for r in (payload.get("data") or {}).get("results") or []:
+        state = "成功" if r.get("success") else "失败"
+        extra = r.get("share_url") or r.get("message") or ""
+        print(f"  - [{r.get('cloud_name', '')}] {state}: {extra}")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     # 共用选项父解析器，支持放在主命令前或子命令后
     common = argparse.ArgumentParser(add_help=False)
@@ -207,6 +259,45 @@ def _build_parser() -> argparse.ArgumentParser:
     subs.add_parser("status", help="检查 Pan-Relay 服务健康与配置", parents=[common])
     acc_p = subs.add_parser("accounts", help="查看网盘账号池状态与剩余容量（需 admin 权限）", parents=[common])
     acc_p.add_argument("--cloud", default="", help="按网盘名称过滤（如 百度网盘、迅雷网盘）")
+    acc_p.add_argument("--role", choices=["", "transfer", "ad_source"], default="", help="按账号用途过滤（transfer / ad_source）")
+
+    # account (新增/更新/测活/保活/删除账号)
+    accm_p = subs.add_parser("account", help="管理网盘账号池：新增/更新/测活/全量保活/删除（需 admin 权限）", parents=[common])
+    accm_sub = accm_p.add_subparsers(dest="account_cmd", required=True)
+
+    accm_create = accm_sub.add_parser("create", help="新增网盘账号并可选立即测活", parents=[common])
+    accm_create.add_argument("--cloud", required=True, help="网盘名称或简称（如 百度网盘、迅雷网盘、夸克网盘）")
+    accm_create.add_argument("--credential", required=True, help="账号凭证（Cookie / refresh_token / 迅雷 JSON）")
+    accm_create.add_argument("--name", default="", help="账号备注名称")
+    accm_create.add_argument("--extra-data", default=None, help="可选扩展配置 JSON 字符串")
+    accm_create.add_argument("--role", choices=["transfer", "ad_source"], default="transfer", help="账号用途（transfer 主转存 / ad_source 引流小号）")
+    accm_create.add_argument("--priority", type=int, default=0, help="调度优先级（越小越优先）")
+    accm_create.add_argument("--weight", type=int, default=10, help="加权轮询权重（>=1）")
+    accm_create.add_argument("--inactive", action="store_true", help="创建时默认停用")
+    accm_create.add_argument("--no-test", action="store_true", help="创建后跳过立即测活")
+
+    accm_upd = accm_sub.add_parser("update", help="局部更新网盘账号凭证或属性", parents=[common])
+    accm_upd.add_argument("account_id", type=int, help="账号 ID")
+    accm_upd.add_argument("--name", default=None, help="新账号备注名称")
+    accm_upd.add_argument("--credential", default=None, help="新账号凭证（不传则保留原凭证）")
+    accm_upd.add_argument("--extra-data", default=None, help="新扩展配置 JSON 字符串")
+    accm_upd.add_argument("--role", choices=["transfer", "ad_source"], default=None, help="修改账号用途")
+    accm_upd_active = accm_upd.add_mutually_exclusive_group()
+    accm_upd_active.add_argument("--enable", action="store_true", help="启用该账号")
+    accm_upd_active.add_argument("--disable", action="store_true", help="停用该账号")
+    accm_upd.add_argument("--priority", type=int, default=None, help="新调度优先级")
+    accm_upd.add_argument("--weight", type=int, default=None, help="新加权权重")
+    accm_upd_test = accm_upd.add_mutually_exclusive_group()
+    accm_upd_test.add_argument("--test", action="store_true", help="更新后强制立即测活")
+    accm_upd_test.add_argument("--no-test", action="store_true", help="更新后跳过测活")
+
+    accm_test = accm_sub.add_parser("test", help="单账号立即测活并刷新剩余空间", parents=[common])
+    accm_test.add_argument("account_id", type=int, help="账号 ID")
+
+    accm_sub.add_parser("keepalive", help="全量启用账号保活续期与空间刷新", parents=[common])
+
+    accm_del = accm_sub.add_parser("delete", help="删除指定网盘账号", parents=[common])
+    accm_del.add_argument("account_id", type=int, help="账号 ID")
 
     # search / check
     search_p = subs.add_parser("search", help="搜索全网或自有库网盘资源", parents=[common])
@@ -276,6 +367,94 @@ def _build_parser() -> argparse.ArgumentParser:
     df_p.add_argument("--account-id", type=int, default=None, help="指定账号池 ID（可选）")
     df_p.add_argument("--share-url", default="", help="关联分享链接（可选）")
     df_p.add_argument("--keep-db", action="store_true", help="仅删物理网盘文件，不清理匹配的本地记录")
+
+    # ad-filter
+    af_p = subs.add_parser("ad-filter", help="查看或修改转存广告文件净化配置（需 admin 权限）", parents=[common])
+    af_sub = af_p.add_subparsers(dest="ad_filter_cmd", required=True)
+    af_sub.add_parser("get", help="查看当前广告文件净化开关与关键词", parents=[common])
+    af_set = af_sub.add_parser("set", help="更新广告文件净化配置", parents=[common])
+    af_toggle = af_set.add_mutually_exclusive_group()
+    af_toggle.add_argument("--enable", action="store_true", help="开启广告文件净化")
+    af_toggle.add_argument("--disable", action="store_true", help="关闭广告文件净化")
+    af_set.add_argument("--keywords", nargs="+", default=None, help="全量替换关键词列表")
+    af_set.add_argument("--add", dest="add_keywords", nargs="+", default=None, help="增量添加广告关键词")
+    af_set.add_argument("--remove", dest="remove_keywords", nargs="+", default=None, help="增量移除广告关键词")
+    af_set.add_argument("--title-mode", choices=["strict", "loose", "off"], default=None, help="标题匹配过滤模式")
+
+    # custom-ad
+    ca_p = subs.add_parser("custom-ad", help="查看或修改自定义引流广告植入配置（需 admin 权限）", parents=[common])
+    ca_sub = ca_p.add_subparsers(dest="custom_ad_cmd", required=True)
+    ca_sub.add_parser("get", help="查看当前引流植入总开关与各网盘链接", parents=[common])
+    ca_set = ca_sub.add_parser("set", help="更新自定义引流广告植入配置", parents=[common])
+    ca_toggle = ca_set.add_mutually_exclusive_group()
+    ca_toggle.add_argument("--enable", action="store_true", help="开启自定义引流植入总开关")
+    ca_toggle.add_argument("--disable", action="store_true", help="关闭自定义引流植入总开关")
+    ca_set.add_argument("--cloud", default="", help="单个网盘标识或中文名（如 baidu / 百度网盘 / xunlei / 迅雷网盘）")
+    ca_set.add_argument("--share-url", "--ad-url", dest="ad_url", default=None, help="该网盘的永久引流分享链接（传空字符串表示清空）")
+    ca_set.add_argument("--clear-cloud", default="", help="快捷清空指定网盘的引流链接")
+
+    # ad-package
+    ap_p = subs.add_parser("ad-package", help="管理本地引流素材包并通过小号一键发布（需 admin 权限）", parents=[common])
+    ap_sub = ap_p.add_subparsers(dest="ad_package_cmd", required=True)
+    ap_sub.add_parser("list", help="查看引流素材包、风控自检及引流小号状态", parents=[common])
+    ap_txt = ap_sub.add_parser("save-text", help="新建或更新包内 .txt/.md 说明文件", parents=[common])
+    ap_txt.add_argument("package_id", type=int, help="引流包 ID")
+    ap_txt.add_argument("--filename", required=True, help="文件名（如 00-资源说明与补链指南.txt）")
+    ap_txt.add_argument("--content", required=True, help="文本内容（支持 {site_name} / {site_url} 占位符）")
+    ap_pub = ap_sub.add_parser("publish", help="用引流小号一键上传发布到网盘并生成永久链接", parents=[common])
+    ap_pub.add_argument("package_id", type=int, help="引流包 ID")
+    ap_pub.add_argument("--clouds", nargs="+", default=["baidu", "xunlei"], help="目标网盘（baidu / xunlei / all）")
+    ap_pub.add_argument("--account-id", type=int, default=None, help="指定引流小号 ID（仅单网盘生效）")
+    ap_pub.add_argument("--no-apply", action="store_true", help="仅生成分享链接，不自动回填引流配置")
+    ap_pub.add_argument("--enable", action="store_true", help="发布成功后自动开启引流广告植入总开关")
+
+    # netdisk (纯底层网盘原子原语)
+    nd_p = subs.add_parser("netdisk", help="纯网盘底层原子操作：透视分享/列目录/精准转存/文件操作/创建分享（需 admin 权限）", parents=[common])
+    nd_sub = nd_p.add_subparsers(dest="netdisk_cmd", required=True)
+
+    nd_ins = nd_sub.add_parser("inspect", help="透视外部百度/迅雷分享链接内的文件与子目录树", parents=[common])
+    nd_ins.add_argument("share_url", help="外部网盘分享链接")
+    nd_ins.add_argument("--password", default="", help="提取码（可选）")
+    nd_ins.add_argument("--cloud", default="", help="指定网盘（可选）")
+    nd_ins.add_argument("--account-id", type=int, default=None, help="指定账号 ID（可选）")
+    nd_ins.add_argument("--depth", type=int, default=2, help="子目录展开深度 1-3（默认 2）")
+
+    nd_ls = nd_sub.add_parser("ls", help="浏览自有网盘指定目录的真实文件列表", parents=[common])
+    nd_ls.add_argument("--cloud", default="", help="网盘名（如 百度网盘 / 迅雷网盘）")
+    nd_ls.add_argument("--account-id", type=int, default=None, help="指定账号 ID（主号或小号）")
+    nd_ls.add_argument("--dir", dest="dir_path", default="", help="目录路径或 ID")
+    nd_ls.add_argument("--resource-id", type=int, default=None, help="按资源库 ID 快捷定位目录")
+    nd_ls.add_argument("--limit", type=int, default=100, help="返回条数上限")
+
+    nd_tr = nd_sub.add_parser("transfer-items", help="精准转存外部链接中全部或指定子项到目标目录", parents=[common])
+    nd_tr.add_argument("share_url", help="外部网盘分享链接")
+    nd_tr.add_argument("--to-dir", required=True, help="目标目录路径（百度）或目录 ID（迅雷）")
+    nd_tr.add_argument("--cloud", default="", help="网盘名（可选）")
+    nd_tr.add_argument("--account-id", type=int, default=None, help="指定账号 ID（可选）")
+    nd_tr.add_argument("--password", default="", help="提取码（可选）")
+    nd_tr.add_argument("--file-ids", nargs="+", default=None, help="指定要转存的源 file_id / fs_id 列表")
+    nd_tr.add_argument("--source-dir", default="", help="源分享内子目录路径或 ID（可选）")
+    nd_tr.add_argument("--exclude", dest="exclude_keywords", nargs="+", default=None, help="本次临时排除关键词列表")
+
+    nd_op = nd_sub.add_parser("file-op", help="云盘文件/目录原子操作：mkdir / rename / move / copy", parents=[common])
+    nd_op.add_argument("action", choices=["mkdir", "rename", "move", "copy"], help="操作类型")
+    nd_op.add_argument("--cloud", default="", help="网盘名")
+    nd_op.add_argument("--account-id", type=int, default=None, help="指定账号 ID")
+    nd_op.add_argument("--target", nargs="+", default=None, help="源文件/目录路径或 ID")
+    nd_op.add_argument("--dest-dir", default="", help="移动/复制的目标目录")
+    nd_op.add_argument("--new-name", default="", help="重命名或复制后的新名称")
+    nd_op.add_argument("--parent-dir", default="", help="mkdir 父目录")
+    nd_op.add_argument("--dir-name", default="", help="mkdir 新目录名称")
+
+    nd_sh = nd_sub.add_parser("share", help="对自有网盘指定文件或目录生成永久分享链接", parents=[common])
+    nd_sh.add_argument("file_ids", nargs="+", help="网盘文件/目录 ID 或百度完整路径")
+    nd_sh.add_argument("--cloud", default="", help="网盘名")
+    nd_sh.add_argument("--account-id", type=int, default=None, help="指定账号 ID")
+    nd_sh.add_argument("--title", default="", help="分享标题")
+    nd_sh.add_argument("--update-resource-id", type=int, default=None, help="同步更新指定资源库记录")
+    nd_sh.add_argument("--save-as-resource", action="store_true", help="将新分享持久化写入资源库")
+    nd_sh.add_argument("--apply-ad-source", action="store_true", help="同步设为该网盘自定义引流源链接")
+    nd_sh.add_argument("--enable-injection", action="store_true", help="配合 --apply-ad-source 开启引流总开关")
 
     return parser
 
@@ -360,7 +539,48 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "status":
             return _emit(client.status(), as_json, _render_status)
         if args.command == "accounts":
-            return _emit(client.list_accounts(cloud_name=args.cloud), as_json, _render_accounts)
+            return _emit(client.list_accounts(cloud_name=args.cloud, account_role=args.role), as_json, _render_accounts)
+        if args.command == "account":
+            if args.account_cmd == "create":
+                return _emit(
+                    client.create_account(
+                        args.cloud,
+                        args.credential,
+                        account_name=args.name,
+                        extra_data=args.extra_data,
+                        account_role=args.role,
+                        is_active=not args.inactive,
+                        priority=args.priority,
+                        weight=args.weight,
+                        test_now=not args.no_test,
+                    ),
+                    as_json,
+                    _render_account_mutation,
+                )
+            if args.account_cmd == "update":
+                is_active = True if args.enable else (False if args.disable else None)
+                test_now = True if args.test else (False if args.no_test else None)
+                return _emit(
+                    client.update_account(
+                        args.account_id,
+                        account_name=args.name,
+                        credential=args.credential,
+                        extra_data=args.extra_data,
+                        account_role=args.role,
+                        is_active=is_active,
+                        priority=args.priority,
+                        weight=args.weight,
+                        test_now=test_now,
+                    ),
+                    as_json,
+                    _render_account_mutation,
+                )
+            if args.account_cmd == "test":
+                return _emit(client.test_account(args.account_id), as_json, _render_account_mutation)
+            if args.account_cmd == "keepalive":
+                return _emit(client.keepalive_accounts(), as_json, lambda p: print(p.get("message") or "保活完成"))
+            if args.account_cmd == "delete":
+                return _emit(client.delete_account(args.account_id), as_json, lambda p: print(p.get("message") or "删除完成"))
         if args.command == "search":
             return _emit(
                 client.search(args.keyword, scope=args.scope, cloud_name=args.cloud, limit=args.limit),
@@ -446,6 +666,129 @@ def main(argv: Optional[List[str]] = None) -> int:
                 as_json,
                 _render_delete_result,
             )
+        if args.command == "ad-filter":
+            if args.ad_filter_cmd == "get":
+                return _emit(client.get_ad_filter_config(), as_json, _render_ad_filter_config)
+            enabled = True if args.enable else (False if args.disable else None)
+            return _emit(
+                client.update_ad_filter_config(
+                    enabled=enabled,
+                    keywords=args.keywords,
+                    add_keywords=args.add_keywords,
+                    remove_keywords=args.remove_keywords,
+                    title_filter_mode=args.title_mode,
+                ),
+                as_json,
+                _render_ad_filter_config,
+            )
+        if args.command == "custom-ad":
+            if args.custom_ad_cmd == "get":
+                return _emit(client.get_custom_ad_config(), as_json, _render_custom_ad_config)
+            enabled = True if args.enable else (False if args.disable else None)
+            target_cloud = args.clear_cloud or args.cloud
+            target_url = "" if args.clear_cloud else args.ad_url
+            return _emit(
+                client.update_custom_ad_config(
+                    enabled=enabled,
+                    cloud_name=target_cloud,
+                    ad_share_url=target_url,
+                ),
+                as_json,
+                _render_custom_ad_config,
+            )
+        if args.command == "ad-package":
+            if args.ad_package_cmd == "list":
+                return _emit(client.list_ad_packages(), as_json, _render_ad_packages)
+            if args.ad_package_cmd == "save-text":
+                return _emit(
+                    client.save_ad_package_text(args.package_id, args.filename, args.content),
+                    as_json,
+                    lambda p: print(p.get("message") or "文本素材已保存"),
+                )
+            if args.ad_package_cmd == "publish":
+                clouds_arg = "all" if (len(args.clouds) == 1 and args.clouds[0].lower() == "all") else args.clouds
+                return _emit(
+                    client.publish_ad_package(
+                        args.package_id,
+                        clouds=clouds_arg,
+                        account_id=args.account_id,
+                        auto_apply=not args.no_apply,
+                        enable_injection=args.enable,
+                    ),
+                    as_json,
+                    _render_publish_result,
+                )
+        if args.command == "netdisk":
+            if args.netdisk_cmd == "inspect":
+                return _emit(
+                    client.inspect_share(
+                        args.share_url,
+                        password=args.password,
+                        cloud_name=args.cloud,
+                        account_id=args.account_id,
+                        max_depth=args.depth,
+                    ),
+                    as_json,
+                    lambda p: print(json.dumps(p.get("data") or p, ensure_ascii=False, indent=2)),
+                )
+            if args.netdisk_cmd == "ls":
+                return _emit(
+                    client.list_netdisk_dir(
+                        cloud_name=args.cloud,
+                        account_id=args.account_id,
+                        dir_path=args.dir_path,
+                        resource_id=args.resource_id,
+                        limit=args.limit,
+                    ),
+                    as_json,
+                    lambda p: print(json.dumps(p.get("data") or p, ensure_ascii=False, indent=2)),
+                )
+            if args.netdisk_cmd == "transfer-items":
+                return _emit(
+                    client.transfer_share_items(
+                        args.share_url,
+                        to_dir=args.to_dir,
+                        cloud_name=args.cloud,
+                        account_id=args.account_id,
+                        password=args.password,
+                        file_ids=args.file_ids,
+                        source_dir=args.source_dir,
+                        exclude_keywords=args.exclude_keywords,
+                    ),
+                    as_json,
+                    lambda p: print(p.get("message") or json.dumps(p, ensure_ascii=False)),
+                )
+            if args.netdisk_cmd == "file-op":
+                target_arg = args.target[0] if (args.target and len(args.target) == 1) else args.target
+                return _emit(
+                    client.netdisk_file_op(
+                        args.action,
+                        cloud_name=args.cloud,
+                        account_id=args.account_id,
+                        target=target_arg,
+                        dest_dir=args.dest_dir,
+                        new_name=args.new_name,
+                        dir_name=args.dir_name,
+                        parent_dir=args.parent_dir,
+                    ),
+                    as_json,
+                    lambda p: print(p.get("message") or json.dumps(p, ensure_ascii=False)),
+                )
+            if args.netdisk_cmd == "share":
+                return _emit(
+                    client.create_netdisk_share(
+                        args.file_ids,
+                        cloud_name=args.cloud,
+                        account_id=args.account_id,
+                        title=args.title,
+                        update_resource_id=args.update_resource_id,
+                        save_as_resource=args.save_as_resource,
+                        apply_as_ad_source=args.apply_ad_source,
+                        enable_injection=args.enable_injection,
+                    ),
+                    as_json,
+                    lambda p: print(f"分享链接: {(p.get('data') or {}).get('share_url') or ''}"),
+                )
     except PanRelayAPIError as exc:
         err_payload = {"success": False, "status_code": exc.status_code, "message": exc.message}
         if as_json:

@@ -3,9 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>开发者 API 指南 - Pan-Relay</title>
-    <link rel="shortcut icon" href="{{ url_for('static', filename='images/favicon.ico') }}">
-    <link rel="icon" href="{{ url_for('static', filename='images/favicon.ico') }}" type="image/x-icon">
+    <title>开发者 API 指南 - {{ site_name or 'AY云盘搜' }}</title>
+    <link rel="shortcut icon" href="{{ url_for('static', filename='images/favicon.ico') }}?v=2">
+    <link rel="icon" href="{{ url_for('static', filename='images/favicon.ico') }}?v=2" type="image/x-icon">
     <script src="https://cdn.tailwindcss.com/3.4.17"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css">
     <style>
@@ -26,10 +26,9 @@
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
             <div class="flex items-center space-x-3">
                 <a href="/" class="flex items-center space-x-2.5">
-                    <div class="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center font-bold text-lg shadow-sm">
-                        <i class="fas fa-relay"></i>
-                    </div>
-                    <span class="text-lg font-bold tracking-tight text-slate-900">Pan-Relay API</span>
+                    <img src="{{ url_for('static', filename='images/search_logo.png') }}?v=2"
+                        class="w-9 h-9 rounded-xl object-contain shadow-sm" alt="{{ site_name or 'AY云盘搜' }}">
+                    <span class="text-lg font-bold tracking-tight text-slate-900">{{ site_name or 'AY云盘搜' }} API</span>
                 </a>
                 <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200">v1.0 REST</span>
             </div>
@@ -65,7 +64,7 @@
                     <i class="fas fa-bolt text-yellow-400"></i>
                     <span>小程序 / APP / 第三方平台接入方案</span>
                 </div>
-                <h1 class="text-2xl sm:text-4xl font-extrabold tracking-tight">Pan-Relay 开发者 API 接口指南</h1>
+                <h1 class="text-2xl sm:text-4xl font-extrabold tracking-tight">{{ site_name or 'AY云盘搜' }} 开发者 API 接口指南</h1>
                 <p class="text-slate-300 text-sm sm:text-base leading-relaxed">
                     提供两步走中转逻辑：从资源搜索 (包含纯站长收益库 <code class="text-blue-300 bg-white/10 px-1 py-0.5 rounded">scope=own</code> 与全网聚合) 到自动化转存替换专属链接 (<code class="text-emerald-300 bg-white/10 px-1 py-0.5 rounded">POST /api/v1/transfer</code>)，并内置原生 12 大网盘免登录测活与防空链拦截。
                 </p>
@@ -592,7 +591,9 @@ panrelay check "https://pan.baidu.com/s/1xxxx"
 panrelay transfer "https://pan.baidu.com/s/1xxxx" --title "资源名"
 panrelay metrics summary --days 7
 panrelay delete-resource 70 --delete-netdisk
-panrelay delete-file --cloud 迅雷网盘 --file-id "VP9xxx"</pre>
+panrelay delete-file --cloud 迅雷网盘 --file-id "VP9xxx"
+panrelay ad-filter set --enable --add 公众号 引流群
+panrelay custom-ad set --enable --cloud 百度网盘 --share-url "https://pan.baidu.com/s/1xxx?pwd=abcd"</pre>
                 </div>
                 <div class="rounded-xl bg-slate-50 border border-slate-200/80 p-4 space-y-2">
                     <div class="text-xs font-bold text-slate-800"><i class="fas fa-plug text-indigo-500 mr-1"></i> 远程 MCP（Streamable HTTP）接入</div>
@@ -676,7 +677,7 @@ panrelay delete-file --cloud 迅雷网盘 --file-id "VP9xxx"</pre>
     <!-- Footer -->
     <footer class="mt-auto py-6 border-t border-slate-200/80 bg-white text-center text-xs text-slate-500">
         <div class="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-3">
-            <div>&copy; {{ current_year or 2026 }} Pan-Relay. 基于 Python Flask & SQLite 开发。</div>
+            <div>&copy; {{ current_year or 2026 }} {{ site_name or 'AY云盘搜' }}. 基于 Python Flask & SQLite 开发。</div>
             <div class="flex items-center space-x-4">
                 <a href="/admin/api-config" class="hover:text-slate-800 transition-colors">管理后台</a>
                 <a href="/" class="hover:text-slate-800 transition-colors">前台搜索</a>

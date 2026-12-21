@@ -13,9 +13,9 @@ Pan-Relay 提供统一的 REST API v1 分级应用令牌（Scoped API Token）�
 | `search` | 搜索全网/自有库资源、链接有效性检测 | 普通外部用户、只读搜索 Agent |
 | `transfer` | 动态转存换链（`/api/v1/transfer`） | 合作方、下游转链 Agent |
 | `metrics` | 查询自有资源库、分享转化总览与历史趋势 | 数据分析、复盘 Agent |
-| `admin` | 永久持久化入库（`/api/v1/save`）、触发转化同步、查看脱敏账号容量、删除资源记录与物理网盘文件（`/api/v1/resources/<id>`、`/api/v1/netdisk/delete`） | 站长本人 CLI / 本地 MCP / 自动化脚本 |
+| `admin` | 永久持久化入库（`/api/v1/save`）、触发转化同步、网盘账号池查看/新增/更新/测活/保活/删除（`/api/v1/accounts*`，凭据只写不回显）、删除资源记录与物理网盘文件（`/api/v1/resources/<id>`、`/api/v1/netdisk/delete`）、纯网盘底层原语、广告净化与引流素材包管理 | 站长本人 CLI / 本地 MCP / 自动化脚本 |
 
-> 即使具备 `admin` 权限，REST v1 / CLI / MCP 均**不会返回网盘 Cookie/Token 凭证**，也不暴露修改系统配置的接口；删除类操作仅限 `admin` 令牌调用并在 MCP 工具元信息中标注 `destructive_hint=True`。
+> 即使具备 `admin` 权限，REST v1 / CLI / MCP 均**不会返回或记录明文网盘 Cookie/Token 凭证**（账号凭证仅支持单向写入并自动清缓存测活），也不暴露站长安全策略或管理员密码修改接口；删除类操作仅限 `admin` 令牌调用并在 MCP 工具元信息中标注 `destructive_hint=True`。
 
 ---
 
@@ -28,7 +28,10 @@ panrelay auth status
 
 # 2) 常用命令（全部支持 --json 输出与 --url / --token 临时覆盖）
 panrelay status
-panrelay accounts
+panrelay accounts --role ad_source
+panrelay account update 6 --credential "BDUSS=..."
+panrelay account test 6
+panrelay account keepalive
 panrelay search "关键词" --scope all --limit 15
 panrelay check "https://pan.baidu.com/s/..."
 panrelay transfer "https://..." --title "资源名"
@@ -39,6 +42,17 @@ panrelay metrics history 9 --limit 30
 panrelay metrics sync --force
 panrelay delete-resource 70 --delete-netdisk
 panrelay delete-file --cloud 百度网盘 --file-id "/Pan-Relay分享/资源目录"
+panrelay ad-filter get
+panrelay ad-filter set --enable --add 公众号 引流群
+panrelay custom-ad get
+panrelay custom-ad set --enable --cloud 百度网盘 --share-url "https://pan.baidu.com/s/1xxx?pwd=abcd"
+panrelay ad-package list
+panrelay ad-package publish 1 --clouds baidu xunlei --enable
+panrelay netdisk inspect "https://pan.baidu.com/s/1xxx?pwd=abcd"
+panrelay netdisk ls --cloud 百度网盘 --dir "/Pan-Relay分享"
+panrelay netdisk file-op mkdir --cloud 百度网盘 --parent-dir "/Pan-Relay分享" --dir-name "干净目录"
+panrelay netdisk transfer-items "https://pan.baidu.com/s/1xxx" --to-dir "/Pan-Relay分享/干净目录" --exclude 广告 公众号
+panrelay netdisk share "/Pan-Relay分享/干净目录" --cloud 百度网盘 --title "资源标题" --save-as-resource
 ```
 
 ---

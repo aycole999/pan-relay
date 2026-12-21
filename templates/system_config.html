@@ -1,7 +1,7 @@
 {% extends "admin_layout.html" %}
 {% set active_page = active_page or 'config_system' %}
 
-{% block title %}系统配置 - Pan-Relay Console{% endblock %}
+{% block title %}系统配置 - {{ site_name or 'AY云盘搜' }} 控制台{% endblock %}
 
 {% block content %}
 <div id="systemConfigContainer"
@@ -347,6 +347,28 @@
                                 </div>
                             </div>
                         </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 引流素材文件管理器快捷入口 -->
+            <section class="admin-panel" id="adPackagesStudioPanel">
+                <div class="admin-panel-header">
+                    <div class="admin-panel-title-area">
+                        <h2 class="admin-panel-title">
+                            <i class="fas fa-folder-tree text-indigo-600"></i> 引流素材工作台（文件管理器 &amp; 云端小号浏览）
+                        </h2>
+                        <p class="admin-panel-desc">支持多级子文件夹、拖拽上传、重命名、文本变量实时预览、小号一键发布与百度/迅雷云端小号目录实时管理</p>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <a href="{{ url_for('system_config.ad_studio_page') }}"
+                            class="btn btn-primary btn-sm text-xs px-3.5">
+                            <i class="fas fa-up-right-from-square mr-1"></i> 打开全宽引流素材工作台
+                        </a>
+                        <a href="{{ url_for('system_config.cloud_accounts_page') }}"
+                            class="btn btn-outline-secondary btn-sm text-xs px-2.5">
+                            <i class="fas fa-user-shield mr-1 text-purple-600"></i> 管理引流小号
+                        </a>
                     </div>
                 </div>
             </section>

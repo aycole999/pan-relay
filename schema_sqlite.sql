@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS cloud_accounts (
   left_space_bytes INTEGER DEFAULT 0,
   priority INTEGER NOT NULL DEFAULT 0,
   weight INTEGER NOT NULL DEFAULT 10,
+  account_role TEXT NOT NULL DEFAULT 'transfer',
   transferred_count INTEGER DEFAULT 0,
   last_used_at DATETIME DEFAULT NULL,
   last_keepalive_at DATETIME DEFAULT NULL,
@@ -81,6 +82,32 @@ CREATE TABLE IF NOT EXISTS cloud_accounts (
 
 CREATE INDEX IF NOT EXISTS idx_accounts_lookup ON cloud_accounts(cloud_name, is_active, is_valid);
 CREATE INDEX IF NOT EXISTS idx_accounts_priority ON cloud_accounts(cloud_name, priority ASC, updated_at ASC);
+
+CREATE TABLE IF NOT EXISTS ad_packages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  description TEXT DEFAULT '',
+  is_default INTEGER NOT NULL DEFAULT 0,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ad_package_publications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  package_id INTEGER NOT NULL,
+  cloud_name TEXT NOT NULL,
+  account_id INTEGER DEFAULT NULL,
+  account_name TEXT DEFAULT '',
+  remote_dir TEXT DEFAULT '',
+  share_url TEXT DEFAULT '',
+  file_names TEXT DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'success',
+  error_message TEXT DEFAULT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_ad_pub_pkg_time ON ad_package_publications(package_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ad_pub_cloud_time ON ad_package_publications(cloud_name, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS system_config (
   config_key TEXT PRIMARY KEY,

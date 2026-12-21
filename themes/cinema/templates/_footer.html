@@ -3,7 +3,7 @@
     <div class="site-footer__identity">
       <a class="site-footer__brand" href="/">
         <img class="site-footer__logo" src="{{ site_logo }}" alt="">
-        <span>{{ site_name or 'Pan-Relay' }}</span>
+        <span>{{ site_name or 'AY云盘搜' }}</span>
       </a>
       {% if enable_frontend_footer_text and frontend_footer_text %}<p>{{ frontend_footer_text }}</p>{% endif %}
     </div>
@@ -13,7 +13,7 @@
       <div class="site-footer__meta">
         <a href="/#hot-search">热搜榜</a>
         <a href="/#resource-hall">资源大厅</a>
-        {% if enable_frontend_copyright %}<span>{% if frontend_copyright_text %}{{ frontend_copyright_text }}{% else %}© {{ current_year or 2026 }} {{ site_name or 'Pan-Relay' }}{% endif %}</span>{% endif %}
+        {% if enable_frontend_copyright %}<span>{% if frontend_copyright_text %}{{ frontend_copyright_text }}{% else %}© {{ current_year or 2026 }} {{ site_name or 'AY云盘搜' }}{% endif %}</span>{% endif %}
       </div>
     </div>
   </div>

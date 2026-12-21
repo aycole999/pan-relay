@@ -152,6 +152,17 @@ class AccountPoolManager:
             logger.error(f"实例化网盘客户端异常 (cloud={cloud_name}, account_id={account.get('id')}): {exc}")
             return None
 
+    def get_ad_source_accounts(
+        self, cloud_name: str, only_active: bool = True, only_valid: bool = False
+    ) -> List[Dict[str, Any]]:
+        """获取指定平台用于存放/发布引流素材包的专用小号列表。"""
+        return get_accounts_by_cloud(
+            cloud_name,
+            only_active=only_active,
+            only_valid=only_valid,
+            account_role="ad_source",
+        )
+
     def get_client_by_account_id(self, account_id: int) -> Optional[Any]:
         """
         按 account_id 查询并实例化客户端（常用于按账号精准清理删除过期分享）。
@@ -165,9 +176,12 @@ class AccountPoolManager:
         self, cloud_name: str, min_left_space_bytes: int = 0
     ) -> List[Dict[str, Any]]:
         """
-        获取指定平台所有符合条件（激活、有效、剩余空间足够）的可用候选账号列表。
+        获取指定平台所有符合条件（激活、有效、剩余空间足够且为常规转存角色）的可用候选账号列表。
+        引流专用小号（account_role='ad_source'）会被严格排除，防止参与常规资源转存。
         """
-        accounts = get_accounts_by_cloud(cloud_name, only_active=True, only_valid=True)
+        accounts = get_accounts_by_cloud(
+            cloud_name, only_active=True, only_valid=True, account_role="transfer"
+        )
         if not accounts:
             return []
 

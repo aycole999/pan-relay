@@ -390,8 +390,22 @@ class TestCliAndMcpServer(unittest.TestCase):
             "pan_get_resource_metrics",
             "pan_sync_share_metrics",
             "pan_list_accounts",
+            "pan_manage_account",
+            "pan_inspect_share",
+            "pan_list_netdisk_dir",
+            "pan_transfer_share_items",
+            "pan_netdisk_file_op",
+            "pan_create_netdisk_share",
             "pan_delete_resource",
             "pan_delete_netdisk_file",
+            "pan_get_ad_filter_config",
+            "pan_update_ad_filter_config",
+            "pan_get_custom_ad_config",
+            "pan_update_custom_ad_config",
+            "pan_list_ad_packages",
+            "pan_save_ad_package_text",
+            "pan_manage_ad_package",
+            "pan_publish_ad_package",
         }
         self.assertEqual(tool_names, expected)
         destructive_tools = {"pan_delete_resource", "pan_delete_netdisk_file"}

@@ -1,9 +1,15 @@
+import base64
+from email.utils import formatdate
 import hashlib
+import hmac
 import json
 import logging
+import mimetypes
+import os
 import re
 import threading
 import time
+import urllib.parse
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
@@ -81,6 +87,62 @@ def _derive_device_id(refresh_token: str) -> str:
     return hashlib.md5(f"{refresh_token}xlrefresh".encode("utf-8")).hexdigest()
 
 
+def _calc_xunlei_gcid(data: bytes) -> str:
+    """计算迅雷云盘标准 gcid（分块 SHA1 摘要再做外层 SHA1，大写十六进制）。"""
+    size = len(data)
+    if size == 0:
+        return hashlib.sha1(b"").hexdigest().upper()
+    block_size = 0x40000  # 256 KiB
+    while size / block_size > 0x200 and block_size < 0x200000:
+        block_size <<= 1
+    outer = hashlib.sha1()
+    for offset in range(0, size, block_size):
+        outer.update(hashlib.sha1(data[offset : offset + block_size]).digest())
+    return outer.hexdigest().upper()
+
+
+def _calc_xunlei_gcid_file(local_path: str) -> str:
+    """流式计算本地文件的迅雷 gcid，支持 200MB 级视频/压缩包且内存占用不超过 2MB。"""
+    size = os.path.getsize(local_path)
+    if size == 0:
+        return hashlib.sha1(b"").hexdigest().upper()
+    block_size = 0x40000  # 256 KiB
+    while size / block_size > 0x200 and block_size < 0x200000:
+        block_size <<= 1
+    outer = hashlib.sha1()
+    with open(local_path, "rb") as fh:
+        while True:
+            chunk = fh.read(block_size)
+            if not chunk:
+                break
+            outer.update(hashlib.sha1(chunk).digest())
+    return outer.hexdigest().upper()
+
+
+def _sign_aliyun_oss_put(
+    *,
+    access_key_id: str,
+    access_key_secret: str,
+    security_token: str,
+    bucket: str,
+    key: str,
+    content_type: str,
+    date_str: str,
+) -> str:
+    """计算阿里云 OSS V1 PUT 直传 Authorization 签名。"""
+    clean_key = key.lstrip("/")
+    canon_oss = f"x-oss-security-token:{security_token}\n" if security_token else ""
+    canon_resource = f"/{bucket}/{clean_key}"
+    string_to_sign = f"PUT\n\n{content_type}\n{date_str}\n{canon_oss}{canon_resource}"
+    digest = hmac.new(
+        access_key_secret.encode("utf-8"),
+        string_to_sign.encode("utf-8"),
+        hashlib.sha1,
+    ).digest()
+    signature = base64.b64encode(digest).decode("ascii")
+    return f"OSS {access_key_id}:{signature}"
+
+
 def _calc_captcha_sign(client_id: str, client_version: str, package_name: str, device_id: str, ts: str) -> str:
     """基于 Android 客户端逆向盐值算法动态计算验证码签名"""
     s = f"{client_id}{client_version}{package_name}{device_id}{ts}"
@@ -123,6 +185,7 @@ class XunleiPanClient(BasePanClient):
             }
         )
         self.access_token = ""
+        self._last_ad_injected_names: List[str] = []
 
     def _sync_refresh_token_from_rotation_cache(self) -> None:
         """仅当当前持有的是并发轮换前的旧令牌时才快进至最新令牌；若数据库已换新凭证则尊重并清掉旧缓存。"""
@@ -371,7 +434,13 @@ class XunleiPanClient(BasePanClient):
         return (res or {}).get("files") or []
 
     def _clean_folder_ads_recursive(
-        self, folder_id: str, ad_cfg: Dict[str, Any], depth: int = 1, max_depth: int = 2
+        self,
+        folder_id: str,
+        ad_cfg: Dict[str, Any],
+        depth: int = 1,
+        max_depth: int = 2,
+        extra_keywords: Optional[List[str]] = None,
+        skipped_collector: Optional[List[str]] = None,
     ) -> Tuple[int, bool]:
         """递归扫描迅雷文件夹内部子文件/子目录并清理广告，返回 (清理数量, 目录是否因全为广告而变空)。"""
         from src.services.ad_filter_service import is_ad_filename
@@ -390,17 +459,26 @@ class XunleiPanClient(BasePanClient):
             ckind = str(child.get("kind") or "")
             if not cid:
                 continue
-            if cname and is_ad_filename(cname, config=ad_cfg):
+            if cname and is_ad_filename(cname, extra_keywords=extra_keywords, config=ad_cfg):
                 logger.info("迅雷网盘检测到目录内广告文件，标记清理: %s (fid=%s, parent=%s)", cname, cid, folder_id)
                 ad_child_ids.append(cid)
+                if skipped_collector is not None:
+                    skipped_collector.append(cname)
             elif ckind == "drive#folder" and depth < max_depth:
                 sub_del, sub_empty = self._clean_folder_ads_recursive(
-                    cid, ad_cfg, depth=depth + 1, max_depth=max_depth
+                    cid,
+                    ad_cfg,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    extra_keywords=extra_keywords,
+                    skipped_collector=skipped_collector,
                 )
                 deleted_total += sub_del
                 if sub_empty:
                     logger.info("迅雷网盘子目录 %s 内容全为广告，一并清理 (fid=%s)", cname, cid)
                     ad_child_ids.append(cid)
+                    if skipped_collector is not None and cname:
+                        skipped_collector.append(cname)
                 else:
                     remaining_count += 1
             else:
@@ -416,13 +494,20 @@ class XunleiPanClient(BasePanClient):
 
         return deleted_total, (remaining_count == 0 and len(ad_child_ids) > 0)
 
-    def _clean_ad_files_and_folders(self, file_ids: List[str], max_depth: int = 2) -> List[str]:
+    def _clean_ad_files_and_folders(
+        self,
+        file_ids: List[str],
+        max_depth: int = 2,
+        extra_keywords: Optional[List[str]] = None,
+        skipped_collector: Optional[List[str]] = None,
+    ) -> List[str]:
         """扫描迅雷网盘转存后的顶层项与文件夹内部子文件，智能清理广告/引流文件。"""
-        from src.services.ad_filter_service import is_ad_filename
+        from src.services.ad_filter_service import is_ad_filename, normalize_extra_keywords
         from src.services.system_config_service import get_ad_filter_config
 
         ad_cfg = get_ad_filter_config()
-        if not ad_cfg.get("enabled", False):
+        extra_kws = normalize_extra_keywords(extra_keywords)
+        if not ad_cfg.get("enabled", False) and not extra_kws:
             return list(file_ids)
 
         valid_ids: List[str] = []
@@ -438,13 +523,22 @@ class XunleiPanClient(BasePanClient):
                 )
                 name = (info or {}).get("name") or ""
                 kind = (info or {}).get("kind") or ""
-                if name and is_ad_filename(name, config=ad_cfg):
+                if name and is_ad_filename(name, extra_keywords=extra_kws, config=ad_cfg):
                     logger.info("迅雷网盘转存顶层项命中广告关键词，标记清理: %s (fid=%s)", name, fid)
                     ad_ids.append(fid)
+                    if skipped_collector is not None:
+                        skipped_collector.append(name)
                     continue
 
                 if kind == "drive#folder":
-                    sub_del, became_empty = self._clean_folder_ads_recursive(fid, ad_cfg, depth=1, max_depth=max_depth)
+                    sub_del, became_empty = self._clean_folder_ads_recursive(
+                        fid,
+                        ad_cfg,
+                        depth=1,
+                        max_depth=max_depth,
+                        extra_keywords=extra_kws,
+                        skipped_collector=skipped_collector,
+                    )
                     sub_cleaned_total += sub_del
                     if became_empty:
                         logger.warning("迅雷网盘目录 %s (%s) 内容全为广告，准备删除空目录", name, fid)
@@ -474,7 +568,8 @@ class XunleiPanClient(BasePanClient):
         return valid_ids
 
     def add_ad(self, target_dir_id: str, ad_share_url: Optional[str] = None) -> bool:
-        """向迅雷网盘指定的转存文件夹植入个人自定义引流文件（需配置其他迅雷小号的永久分享链接）。"""
+        """向迅雷网盘指定的转存文件夹完整植入个人自定义引流内容（支持分享内全部顶层项）。"""
+        self._last_ad_injected_names = []
         target_url = (ad_share_url or "").strip()
         if not target_url:
             from src.services.system_config_service import get_ad_share_url_for_disk
@@ -529,10 +624,9 @@ class XunleiPanClient(BasePanClient):
                 logger.warning("迅雷网盘引流链接缺少可转存文件或 pass_code_token (share_id=%s)", share_id)
                 return False
 
-            first_item = ad_files[0]
-            first_fid = str(first_item.get("id") or "").strip()
-            first_name = str(first_item.get("name") or "")
-            if not first_fid:
+            ad_fids = [str(item.get("id") or "").strip() for item in ad_files if str(item.get("id") or "").strip()]
+            ad_names = [str(item.get("name") or "").strip() for item in ad_files if str(item.get("name") or "").strip()]
+            if not ad_fids:
                 return False
 
             restore_res = self._request_pan(
@@ -544,7 +638,7 @@ class XunleiPanClient(BasePanClient):
                     "pass_code_token": pass_code_token,
                     "ancestor_ids": [],
                     "specify_parent_id": True,
-                    "file_ids": [first_fid],
+                    "file_ids": ad_fids,
                 },
                 action="POST:/drive/v1/share/restore",
             )
@@ -570,11 +664,42 @@ class XunleiPanClient(BasePanClient):
                     logger.warning("迅雷网盘植入引流文件任务未完成 (task_id=%s): %s", task_id, task_res.get("message"))
                     return False
 
-            logger.info("迅雷网盘已向目录 %s 成功植入引流文件 '%s' (share_id=%s)", target_dir_id, first_name, share_id)
+            self._last_ad_injected_names = ad_names
+            logger.info(
+                "迅雷网盘已向目录 %s 成功植入 %d 项引流内容 %s (share_id=%s)",
+                target_dir_id,
+                len(ad_fids),
+                ad_names[:5],
+                share_id,
+            )
             return True
         except Exception as exc:
             logger.error("迅雷网盘植入自定义广告异常: %s", exc)
             return False
+
+    def _create_unique_folder(self, parent_id: str, dir_name: str) -> Optional[str]:
+        """在迅雷网盘指定父目录下创建全新外层目录（不复用已有同名目录，避免资源串混）。"""
+        clean_name = str(dir_name or "").strip().strip("/") or "精选资源"
+        normalized_parent = "" if parent_id in ("0", "/", "root", None) else str(parent_id).strip()
+        for candidate in (clean_name, f"{clean_name}({int(time.time()) % 10000})"):
+            try:
+                create_res = self._request_pan(
+                    "POST",
+                    "https://api-pan.xunlei.com/drive/v1/files",
+                    payload={
+                        "kind": "drive#folder",
+                        "name": candidate,
+                        "parent_id": normalized_parent,
+                    },
+                    action="POST:/drive/v1/files",
+                )
+                if create_res and not create_res.get("error_code"):
+                    new_id = (create_res.get("file") or {}).get("id") or create_res.get("id")
+                    if new_id:
+                        return str(new_id)
+            except Exception as exc:
+                logger.warning("迅雷网盘创建整理外层目录异常 (%s): %s", candidate, exc)
+        return None
 
     def get_or_create_dir(self, dir_name: str, parent_id: str = "") -> str:
         """获取或创建迅雷网盘目标目录"""
@@ -613,6 +738,638 @@ class XunleiPanClient(BasePanClient):
             logger.error("迅雷网盘获取或创建目录异常: %s", exc)
 
         return normalized_parent
+
+    def upload_file(
+        self,
+        local_path: str,
+        target_dir: str,
+        remote_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        将本地文件流式上传至迅雷云盘指定目录（流式计算 gcid + 申请上传任务 + 阿里云 OSS STS 流式直传）。
+        支持 200MB 级视频/压缩包且低内存占用；target_dir 传入目录 ID（或空串表示根目录）。
+        """
+        self.last_error = ""
+        if not local_path or not os.path.isfile(local_path):
+            self.last_error = f"本地文件不存在: {local_path}"
+            return None
+
+        size = os.path.getsize(local_path)
+        if size <= 0:
+            self.last_error = "不能上传空文件"
+            return None
+
+        clean_name = (remote_name or os.path.basename(local_path)).strip()
+        normalized_parent = "" if target_dir in ("0", "/", "root", None) else str(target_dir).strip()
+        ext = os.path.splitext(clean_name)[1].lstrip(".").lower()
+        gcid = _calc_xunlei_gcid_file(local_path)
+
+        try:
+            create_res = self._request_pan(
+                "POST",
+                "https://api-pan.xunlei.com/drive/v1/files",
+                payload={
+                    "kind": "drive#file",
+                    "parent_id": normalized_parent,
+                    "name": clean_name,
+                    "size": str(size),
+                    "hash": gcid,
+                    "upload_type": "UPLOAD_TYPE_RESUMABLE",
+                    "file_extension": ext,
+                    "space": "",
+                },
+                action="POST:/drive/v1/files",
+            )
+            if not create_res or create_res.get("error_code"):
+                err_msg = (create_res or {}).get("error_description") or (create_res or {}).get("error_code") or "创建上传任务失败"
+                self.last_error = f"迅雷网盘创建上传任务失败: {err_msg}"
+                logger.error("%s (%s)", self.last_error, create_res)
+                return None
+
+            file_obj = create_res.get("file") or {}
+            file_id = str(file_obj.get("id") or create_res.get("id") or "").strip()
+            if not file_id:
+                self.last_error = f"迅雷网盘未返回上传文件 ID: {create_res}"
+                logger.error("%s", self.last_error)
+                return None
+
+            # 秒传命中（文件已存在云端，直接完成）
+            if (
+                create_res.get("upload_type") == "UPLOAD_TYPE_UNKNOWN"
+                or file_obj.get("phase") == "PHASE_TYPE_COMPLETE"
+            ):
+                logger.info("迅雷网盘文件秒传完成: %s (id=%s)", clean_name, file_id)
+                return {"file_id": file_id, "name": clean_name, "path": file_id}
+
+            resumable = create_res.get("resumable") or {}
+            params = resumable.get("params") or {}
+            ak = str(params.get("access_key_id") or "").strip()
+            sk = str(params.get("access_key_secret") or "").strip()
+            sts_token = str(params.get("security_token") or "").strip()
+            bucket = str(params.get("bucket") or "").strip()
+            endpoint = str(params.get("endpoint") or "").strip()
+            obj_key = str(params.get("key") or "").strip().lstrip("/")
+            if not (ak and sk and bucket and endpoint and obj_key):
+                self.last_error = f"迅雷网盘上传响应缺少 OSS 参数: {list(params.keys())}"
+                logger.error("%s", self.last_error)
+                return None
+
+            content_type = mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
+            date_str = formatdate(usegmt=True)
+            auth_header = _sign_aliyun_oss_put(
+                access_key_id=ak,
+                access_key_secret=sk,
+                security_token=sts_token,
+                bucket=bucket,
+                key=obj_key,
+                content_type=content_type,
+                date_str=date_str,
+            )
+
+            endpoint_host = endpoint.replace("https://", "").replace("http://", "").strip("/")
+            host = endpoint_host if endpoint_host.startswith(f"{bucket}.") else f"{bucket}.{endpoint_host}"
+            upload_url = f"https://{host}/{urllib.parse.quote(obj_key, safe='/')}"
+
+            oss_headers = {
+                "Date": date_str,
+                "Content-Type": content_type,
+                "Content-Length": str(size),
+                "Authorization": auth_header,
+            }
+            if sts_token:
+                oss_headers["x-oss-security-token"] = sts_token
+
+            with open(local_path, "rb") as up_fh:
+                put_resp = requests.put(upload_url, data=up_fh, headers=oss_headers, timeout=300)
+            if not (200 <= put_resp.status_code < 300):
+                self.last_error = f"迅雷网盘 OSS 上传失败: HTTP {put_resp.status_code} {put_resp.text[:200]}"
+                logger.error("%s", self.last_error)
+                return None
+
+            logger.info("迅雷网盘上传文件成功: %s (id=%s)", clean_name, file_id)
+            return {"file_id": file_id, "name": clean_name, "path": file_id}
+        except Exception as exc:
+            self.last_error = f"迅雷网盘上传文件异常: {exc}"
+            logger.error("迅雷网盘上传文件异常 (%s): %s", clean_name, exc)
+            return None
+
+    def create_share_for_files(self, file_ids: List[Any], title: str = "") -> Optional[str]:
+        """将一个或多个迅雷文件 ID 直接打包生成永久有效分享链接（expiration_days=-1）。"""
+        self.last_error = ""
+        clean_ids = [str(f).strip() for f in (file_ids or []) if str(f).strip()]
+        if not clean_ids:
+            self.last_error = "未提供有效的迅雷文件 ID"
+            return None
+
+        try:
+            share_result = self._request_pan(
+                "POST",
+                "https://api-pan.xunlei.com/drive/v1/share",
+                payload={
+                    "file_ids": clean_ids,
+                    "share_to": "copy",
+                    "params": {
+                        "subscribe_push": "false",
+                        "WithPassCodeInLink": "true",
+                    },
+                    "title": (title or "资源说明").strip(),
+                    "restore_limit": "-1",
+                    "expiration_days": "-1",
+                },
+                action="POST:/drive/v1/share",
+            )
+            if not share_result or share_result.get("error_code") or not share_result.get("share_url"):
+                err_msg = (share_result or {}).get("error_description") or (share_result or {}).get("error_code") or "创建分享失败"
+                self.last_error = f"迅雷网盘创建分享失败: {err_msg}"
+                logger.error("%s", self.last_error)
+                return None
+
+            final_url = str(share_result["share_url"]).strip()
+            pass_code = str(share_result.get("pass_code") or "").strip()
+            if pass_code and "pwd=" not in final_url:
+                final_url = f"{final_url}?pwd={pass_code}"
+            return final_url
+        except Exception as exc:
+            self.last_error = f"迅雷网盘创建分享异常: {exc}"
+            logger.error("迅雷网盘创建分享异常: %s", exc)
+            return None
+
+    def list_dir(self, dir_id_or_path: str = "", limit: int = 100) -> Dict[str, Any]:
+        """列出迅雷云盘指定目录 ID 下的直接子文件夹与文件（过滤已删除项）。"""
+        self.last_error = ""
+        norm_id = "" if dir_id_or_path in ("0", "/", "root", None) else str(dir_id_or_path).strip()
+        try:
+            res = self._request_pan(
+                "GET",
+                "https://api-pan.xunlei.com/drive/v1/files",
+                params={
+                    "parent_id": norm_id,
+                    "limit": max(1, min(int(limit or 100), 200)),
+                    "filters": json.dumps({"trashed": {"eq": False}}),
+                },
+                action="GET:/drive/v1/files",
+            )
+            if not res or res.get("error_code"):
+                err_msg = (res or {}).get("error_description") or (res or {}).get("error_code") or "迅雷网盘列目录失败"
+                self.last_error = f"迅雷网盘列目录失败: {err_msg}"
+                return {"success": False, "dir": norm_id, "items": [], "message": self.last_error}
+
+            items: List[Dict[str, Any]] = []
+            for raw in res.get("files") or []:
+                if raw.get("trashed"):
+                    continue
+                mod = str(raw.get("modified_time") or raw.get("created_time") or "")
+                updated = mod[:16].replace("T", " ") if len(mod) >= 16 else mod
+                fid = str(raw.get("id") or "")
+                items.append({
+                    "id": fid,
+                    "path": fid,
+                    "name": str(raw.get("name") or ""),
+                    "is_dir": raw.get("kind") == "drive#folder",
+                    "size_bytes": int(raw.get("size") or 0),
+                    "updated_at": updated,
+                })
+            items.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"].lower()))
+            return {"success": True, "dir": norm_id, "items": items, "message": "ok"}
+        except Exception as exc:
+            self.last_error = f"迅雷网盘列目录异常: {exc}"
+            return {"success": False, "dir": norm_id, "items": [], "message": self.last_error}
+
+    def _list_share_subdir(
+        self,
+        share_id: str,
+        parent_id: str,
+        pass_code_token: str,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """列出迅雷分享链接指定子目录内容（必须使用 GET /drive/v1/share/detail，/drive/v1/share 会忽略 parent_id 返回根目录）。"""
+        pid_str = str(parent_id or "").strip()
+        if not pid_str:
+            return []
+        sub_detail = self._request_pan(
+            "GET",
+            "https://api-pan.xunlei.com/drive/v1/share/detail",
+            params={
+                "share_id": share_id,
+                "parent_id": pid_str,
+                "pass_code_token": pass_code_token,
+                "limit": max(1, min(int(limit or 100), 200)),
+                "page_token": "",
+                "thumbnail_size": "SIZE_SMALL",
+            },
+            action="GET:/drive/v1/share/detail",
+        ) or {}
+        if sub_detail.get("error_code"):
+            logger.warning(
+                "迅雷分享子目录列表失败 (share_id=%s, parent_id=%s): %s",
+                share_id,
+                pid_str,
+                sub_detail.get("error_description") or sub_detail.get("error_code"),
+            )
+            return []
+        files = sub_detail.get("files") or []
+        # 兜底过滤，防止异常响应回退根目录导致父节点出现在自身子列表中
+        return [f for f in files if str(f.get("id") or "").strip() != pid_str]
+
+    def inspect_share(
+        self,
+        share_url: str,
+        password: Optional[str] = None,
+        max_depth: int = 2,
+    ) -> Dict[str, Any]:
+        """转存前透视外部迅雷分享链接内的文件与子目录树（含静态广告词命中标注）。"""
+        from src.services.ad_filter_service import match_ad_keywords
+        from src.services.system_config_service import get_ad_filter_config
+
+        self.last_error = ""
+        share_id, pwd = self._parse_share_url(share_url, password=password)
+        if not share_id:
+            self.last_error = f"无法解析迅雷分享链接: {share_url}"
+            return {"success": False, "cloud_name": "迅雷网盘", "items": [], "summary": {}, "message": self.last_error}
+
+        detail = self._request_pan(
+            "GET",
+            "https://api-pan.xunlei.com/drive/v1/share",
+            params={
+                "share_id": share_id,
+                "pass_code": pwd,
+                "limit": 100,
+                "pass_code_token": "",
+                "page_token": "",
+                "thumbnail_size": "SIZE_SMALL",
+            },
+            action="GET:/drive/v1/share",
+        )
+        if not detail or detail.get("error_code"):
+            err_msg = (detail or {}).get("error_description") or (detail or {}).get("error_code") or "获取迅雷分享失败"
+            self.last_error = str(err_msg)
+            return {"success": False, "cloud_name": "迅雷网盘", "items": [], "summary": {}, "message": self.last_error}
+
+        share_status = detail.get("share_status")
+        if share_status and share_status != "OK":
+            self.last_error = str(detail.get("share_status_text") or share_status)
+            return {"success": False, "cloud_name": "迅雷网盘", "items": [], "summary": {}, "message": self.last_error}
+
+        pass_code_token = str(detail.get("pass_code_token") or "")
+        ad_cfg = get_ad_filter_config()
+        depth_limit = max(1, min(int(max_depth or 2), 3))
+        stats = {"total_items": 0, "ad_matched_count": 0, "dir_count": 0, "expanded_dirs": 0}
+        visited_dirs: Set[str] = set()
+
+        def _build_nodes(raw_list: List[Dict[str, Any]], depth: int) -> List[Dict[str, Any]]:
+            nodes: List[Dict[str, Any]] = []
+            for raw in raw_list:
+                fid = str(raw.get("id") or "")
+                name = str(raw.get("name") or "").strip()
+                is_dir = raw.get("kind") == "drive#folder"
+                matched_kws = match_ad_keywords(name, config=ad_cfg)
+                node: Dict[str, Any] = {
+                    "id": fid,
+                    "name": name,
+                    "path": fid,
+                    "is_dir": is_dir,
+                    "size_bytes": int(raw.get("size") or 0),
+                    "ad_matched": bool(matched_kws),
+                    "matched_keywords": matched_kws,
+                }
+                stats["total_items"] += 1
+                if matched_kws:
+                    stats["ad_matched_count"] += 1
+                if is_dir:
+                    stats["dir_count"] += 1
+                    if depth < depth_limit and fid and fid not in visited_dirs and stats["expanded_dirs"] < 10:
+                        visited_dirs.add(fid)
+                        stats["expanded_dirs"] += 1
+                        sub_files = self._list_share_subdir(share_id, fid, pass_code_token, limit=100)
+                        node["children"] = _build_nodes(sub_files, depth + 1)
+                nodes.append(node)
+            return nodes
+
+        items = _build_nodes(detail.get("files") or [], 1)
+        return {
+            "success": True,
+            "cloud_name": "迅雷网盘",
+            "share_id": share_id,
+            "title": str(detail.get("title") or detail.get("share_name") or ""),
+            "items": items,
+            "summary": stats,
+            "message": "ok",
+        }
+
+    def rename_file(self, file_id: str, new_name: str) -> Dict[str, Any]:
+        """重命名迅雷网盘中的文件或目录（PATCH /drive/v1/files/{id}）。"""
+        from src.services.ad_filter_service import sanitize_resource_folder_name
+
+        self.last_error = ""
+        fid = str(file_id or "").strip()
+        clean_new = sanitize_resource_folder_name(new_name, fallback="")
+        if not fid or not clean_new:
+            self.last_error = "文件 ID 或目标名称无效"
+            return {"success": False, "message": self.last_error}
+        try:
+            res = self._request_pan(
+                "PATCH",
+                f"https://api-pan.xunlei.com/drive/v1/files/{fid}",
+                payload={"name": clean_new},
+                action=f"PATCH:/drive/v1/files/{fid}",
+            )
+            if res is not None and not res.get("error_code"):
+                return {
+                    "success": True,
+                    "file_id": fid,
+                    "new_name": clean_new,
+                    "message": "重命名成功",
+                }
+            err_msg = (res or {}).get("error_description") or (res or {}).get("error_code") or self.last_error or "重命名失败"
+            self.last_error = str(err_msg)
+            return {"success": False, "message": self.last_error}
+        except Exception as exc:
+            self.last_error = f"迅雷网盘重命名异常: {exc}"
+            return {"success": False, "message": self.last_error}
+
+    def mkdir(self, parent_dir: str = "", dir_name: str = "") -> Dict[str, Any]:
+        """在迅雷网盘指定父目录 ID 下创建新文件夹。"""
+        from src.services.ad_filter_service import sanitize_resource_folder_name
+
+        self.last_error = ""
+        clean_name = sanitize_resource_folder_name(dir_name, fallback="")
+        if not clean_name:
+            self.last_error = "目录名称不能为空"
+            return {"success": False, "id": "", "path": "", "name": "", "message": self.last_error}
+
+        normalized_parent = "" if parent_dir in ("0", "/", "root", None) else str(parent_dir).strip()
+        try:
+            create_res = self._request_pan(
+                "POST",
+                "https://api-pan.xunlei.com/drive/v1/files",
+                payload={
+                    "kind": "drive#folder",
+                    "name": clean_name,
+                    "parent_id": normalized_parent,
+                },
+                action="POST:/drive/v1/files",
+            )
+            if create_res and not create_res.get("error_code"):
+                new_id = str((create_res.get("file") or {}).get("id") or create_res.get("id") or "").strip()
+                if new_id:
+                    return {
+                        "success": True,
+                        "id": new_id,
+                        "path": new_id,
+                        "name": clean_name,
+                        "message": "创建目录成功",
+                    }
+            err_msg = (create_res or {}).get("error_description") or (create_res or {}).get("error_code") or self.last_error or "创建目录失败"
+            self.last_error = str(err_msg)
+            return {"success": False, "id": "", "path": "", "name": clean_name, "message": self.last_error}
+        except Exception as exc:
+            self.last_error = f"迅雷网盘创建目录异常: {exc}"
+            return {"success": False, "id": "", "path": "", "name": clean_name, "message": self.last_error}
+
+    @staticmethod
+    def _is_task_succeeded(task_res: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(task_res, dict) or task_res.get("error_code"):
+            return False
+        p_val = task_res.get("progress")
+        s_val = str(task_res.get("status") or "").upper()
+        ph_val = str(task_res.get("phase") or "").upper()
+        if any(bad in s_val or bad in ph_val for bad in ("ERROR", "FAIL", "CANCEL")):
+            return False
+        return bool(
+            p_val == 100
+            or str(p_val) == "100"
+            or "COMPLETE" in s_val
+            or "COMPLETE" in ph_val
+            or "SUCCESS" in s_val
+        )
+
+    def move_file(self, file_ids_or_paths: Any, dest_dir: str) -> Dict[str, Any]:
+        """将迅雷网盘内一个或多个文件/文件夹移动到目标目录 ID（POST /drive/v1/files:batchMove）。"""
+        self.last_error = ""
+        raw_list = file_ids_or_paths if isinstance(file_ids_or_paths, list) else [file_ids_or_paths]
+        ids = [str(x).strip() for x in raw_list if str(x).strip()]
+        if not ids:
+            self.last_error = "缺少有效的源文件 ID"
+            return {"success": False, "message": self.last_error}
+
+        dest_id = "" if dest_dir in ("0", "/", "root", None) else str(dest_dir).strip()
+        try:
+            res = self._request_pan(
+                "POST",
+                "https://api-pan.xunlei.com/drive/v1/files:batchMove",
+                payload={"ids": ids, "to": {"parent_id": dest_id}},
+                action="POST:/drive/v1/files:batchMove",
+            )
+            if res is not None and not res.get("error_code"):
+                task_id = res.get("task_id")
+                if task_id:
+                    task_res = self._wait_task(task_id, retries=15)
+                    if not self._is_task_succeeded(task_res):
+                        err_msg = (task_res or {}).get("message") or (task_res or {}).get("error_description") or "迅雷异步移动任务未完成或失败"
+                        self.last_error = str(err_msg)
+                        return {"success": False, "dest_dir": dest_id, "message": self.last_error}
+                return {"success": True, "dest_dir": dest_id, "moved_ids": ids, "message": "移动成功"}
+            err_msg = (res or {}).get("error_description") or (res or {}).get("error_code") or self.last_error or "移动失败"
+            self.last_error = str(err_msg)
+            return {"success": False, "message": self.last_error}
+        except Exception as exc:
+            self.last_error = f"迅雷网盘移动文件异常: {exc}"
+            return {"success": False, "message": self.last_error}
+
+    def copy_file_op(self, file_ids_or_paths: Any, dest_dir: str, new_name: str = "") -> Dict[str, Any]:
+        """在迅雷网盘内部复制一个或多个文件/文件夹到目标目录 ID（POST /drive/v1/files:batchCopy）。"""
+        self.last_error = ""
+        raw_list = file_ids_or_paths if isinstance(file_ids_or_paths, list) else [file_ids_or_paths]
+        ids = [str(x).strip() for x in raw_list if str(x).strip()]
+        if not ids:
+            self.last_error = "缺少有效的源文件 ID"
+            return {"success": False, "message": self.last_error}
+
+        dest_id = "" if dest_dir in ("0", "/", "root", None) else str(dest_dir).strip()
+        try:
+            res = self._request_pan(
+                "POST",
+                "https://api-pan.xunlei.com/drive/v1/files:batchCopy",
+                payload={"ids": ids, "to": {"parent_id": dest_id}},
+                action="POST:/drive/v1/files:batchCopy",
+            )
+            if res is not None and not res.get("error_code"):
+                task_id = res.get("task_id")
+                if task_id:
+                    task_res = self._wait_task(task_id, retries=15)
+                    if not self._is_task_succeeded(task_res):
+                        err_msg = (task_res or {}).get("message") or (task_res or {}).get("error_description") or "迅雷异步复制任务未完成或失败"
+                        self.last_error = str(err_msg)
+                        return {"success": False, "dest_dir": dest_id, "message": self.last_error}
+                return {"success": True, "dest_dir": dest_id, "copied_ids": ids, "message": "复制成功"}
+            err_msg = (res or {}).get("error_description") or (res or {}).get("error_code") or self.last_error or "复制失败"
+            self.last_error = str(err_msg)
+            return {"success": False, "message": self.last_error}
+        except Exception as exc:
+            self.last_error = f"迅雷网盘复制文件异常: {exc}"
+            return {"success": False, "message": self.last_error}
+
+    def transfer_share_items(
+        self,
+        share_url: str,
+        to_dir: str = "",
+        *,
+        file_ids: Optional[List[str]] = None,
+        source_dir: str = "",
+        exclude_keywords: Optional[List[str]] = None,
+        password: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        纯原子转存：将外部迅雷分享链接中的全部或指定 file_ids（支持根目录或 source_dir 子目录 ID）
+        精准转存到指定目标目录 ID to_dir，不自动生成分享、不改写目录结构。
+        """
+        from src.services.ad_filter_service import is_ad_filename, normalize_extra_keywords
+
+        self.last_error = ""
+        share_id, pwd = self._parse_share_url(share_url, password=password)
+        if not share_id:
+            self.last_error = f"无法解析迅雷分享链接: {share_url}"
+            return {"success": False, "transferred_ids": [], "transferred_names": [], "skipped_names": [], "message": self.last_error}
+
+        detail = self._request_pan(
+            "GET",
+            "https://api-pan.xunlei.com/drive/v1/share",
+            params={
+                "share_id": share_id,
+                "pass_code": pwd,
+                "limit": 100,
+                "pass_code_token": "",
+                "page_token": "",
+                "thumbnail_size": "SIZE_SMALL",
+            },
+            action="GET:/drive/v1/share",
+        )
+        if not detail or detail.get("error_code"):
+            err_msg = (detail or {}).get("error_description") or (detail or {}).get("error_code") or "获取迅雷分享失败"
+            self.last_error = str(err_msg)
+            return {"success": False, "transferred_ids": [], "transferred_names": [], "skipped_names": [], "message": self.last_error}
+
+        share_status = detail.get("share_status")
+        if share_status and share_status != "OK":
+            self.last_error = str(detail.get("share_status_text") or share_status)
+            return {"success": False, "transferred_ids": [], "transferred_names": [], "skipped_names": [], "message": self.last_error}
+
+        pass_code_token = str(detail.get("pass_code_token") or "")
+        if not pass_code_token:
+            self.last_error = "迅雷分享响应缺少 pass_code_token"
+            return {"success": False, "transferred_ids": [], "transferred_names": [], "skipped_names": [], "message": self.last_error}
+
+        src_parent = str(source_dir or "").strip()
+        if src_parent:
+            candidate_files = self._list_share_subdir(share_id, src_parent, pass_code_token, limit=100)
+        else:
+            candidate_files = detail.get("files") or []
+
+        name_by_id = {str(item.get("id") or ""): str(item.get("name") or "") for item in candidate_files if item.get("id")}
+        explicit_ids = [str(fid).strip() for fid in (file_ids or []) if str(fid).strip()]
+        extra_kws = normalize_extra_keywords(exclude_keywords)
+
+        selected_ids: List[str] = []
+        selected_names: List[str] = []
+        skipped_names: List[str] = []
+
+        if explicit_ids:
+            for fid in explicit_ids:
+                fname = name_by_id.get(fid, "")
+                if extra_kws and fname and is_ad_filename(fname, extra_keywords=extra_kws, config={"enabled": False}):
+                    skipped_names.append(fname)
+                    continue
+                selected_ids.append(fid)
+                if fname:
+                    selected_names.append(fname)
+        else:
+            for item in candidate_files:
+                fid = str(item.get("id") or "").strip()
+                fname = str(item.get("name") or "")
+                if not fid:
+                    continue
+                if extra_kws and is_ad_filename(fname, extra_keywords=extra_kws, config={"enabled": False}):
+                    skipped_names.append(fname)
+                    continue
+                selected_ids.append(fid)
+                selected_names.append(fname)
+
+        norm_to_dir = "" if to_dir in ("/", "\\", "", "0", "root", None) else str(to_dir).strip()
+        if not selected_ids:
+            self.last_error = "过滤后无可转存的文件项"
+            return {
+                "success": False,
+                "to_dir": norm_to_dir,
+                "transferred_ids": [],
+                "transferred_names": [],
+                "skipped_names": skipped_names,
+                "message": self.last_error,
+            }
+
+        restore_result = self._request_pan(
+            "POST",
+            "https://api-pan.xunlei.com/drive/v1/share/restore",
+            payload={
+                "parent_id": norm_to_dir,
+                "share_id": share_id,
+                "pass_code_token": pass_code_token,
+                "ancestor_ids": [src_parent] if src_parent else [],
+                "specify_parent_id": True,
+                "file_ids": selected_ids,
+            },
+            action="POST:/drive/v1/share/restore",
+        )
+        if not restore_result or restore_result.get("error_code"):
+            err_msg = (restore_result or {}).get("error_description") or (restore_result or {}).get("error_code") or "转存失败"
+            self.last_error = str(err_msg)
+            return {
+                "success": False,
+                "to_dir": norm_to_dir,
+                "transferred_ids": [],
+                "transferred_names": [],
+                "skipped_names": skipped_names,
+                "message": self.last_error,
+            }
+
+        new_ids: List[str] = []
+        task_id = restore_result.get("restore_task_id")
+        if task_id:
+            task_res = self._wait_task(task_id, retries=20)
+            if not task_res:
+                self.last_error = "迅雷精准转存任务超时"
+                return {
+                    "success": False,
+                    "to_dir": norm_to_dir,
+                    "transferred_ids": [],
+                    "transferred_names": [],
+                    "skipped_names": skipped_names,
+                    "message": self.last_error,
+                }
+            params_obj = task_res.get("params") or {}
+            raw_trace = params_obj.get("trace_file_ids") or ""
+            if raw_trace:
+                try:
+                    parsed = json.loads(raw_trace) if isinstance(raw_trace, str) else raw_trace
+                    if isinstance(parsed, dict):
+                        new_ids = [str(v) for v in parsed.values() if v]
+                    elif isinstance(parsed, list):
+                        new_ids = [str(v) for v in parsed if v]
+                except Exception:
+                    new_ids = []
+            if not new_ids and isinstance(params_obj.get("file_ids"), list):
+                new_ids = [str(v) for v in params_obj["file_ids"] if v]
+            if not new_ids and task_res.get("file_id"):
+                new_ids = [str(task_res["file_id"])]
+
+        return {
+            "success": True,
+            "cloud_name": "迅雷网盘",
+            "to_dir": norm_to_dir,
+            "transferred_ids": new_ids or selected_ids,
+            "transferred_names": selected_names,
+            "skipped_names": skipped_names,
+            "message": f"已精准转存 {len(selected_ids)} 项",
+        }
 
     def _persist_rotated_refresh_token(self, new_refresh_token: str) -> None:
         """按 account_id 精准持久化轮换后的迅雷 refresh_token，避免多账号池互相覆盖。"""

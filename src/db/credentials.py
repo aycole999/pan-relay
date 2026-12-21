@@ -60,6 +60,7 @@ def get_cookie_by_cloud_name(cloud_name: str) -> Optional[str]:
             """
             SELECT credential FROM cloud_accounts
             WHERE cloud_name = ? AND is_active = 1 AND is_valid = 1
+              AND COALESCE(account_role, 'transfer') = 'transfer'
             ORDER BY priority ASC, updated_at ASC
             LIMIT 1
             """,
@@ -73,6 +74,7 @@ def get_cookie_by_cloud_name(cloud_name: str) -> Optional[str]:
             """
             SELECT credential FROM cloud_accounts
             WHERE cloud_name = ? AND is_active = 1
+              AND COALESCE(account_role, 'transfer') = 'transfer'
             ORDER BY priority ASC, updated_at ASC
             LIMIT 1
             """,
@@ -106,7 +108,8 @@ def save_cookie(cloud_name: str, cookie: str) -> Tuple[bool, str]:
                 SET credential = ?, updated_at = CURRENT_TIMESTAMP 
                 WHERE id = (
                     SELECT id FROM cloud_accounts 
-                    WHERE cloud_name = ? 
+                    WHERE cloud_name = ?
+                      AND COALESCE(account_role, 'transfer') = 'transfer'
                     ORDER BY priority ASC, updated_at ASC 
                     LIMIT 1
                 )
@@ -142,7 +145,8 @@ def delete_cookie(cloud_name: str) -> Tuple[bool, str]:
         DELETE FROM cloud_accounts 
         WHERE id = (
             SELECT id FROM cloud_accounts 
-            WHERE cloud_name = ? 
+            WHERE cloud_name = ?
+              AND COALESCE(account_role, 'transfer') = 'transfer'
             ORDER BY priority ASC, updated_at ASC 
             LIMIT 1
         )

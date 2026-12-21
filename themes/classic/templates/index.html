@@ -5,8 +5,8 @@
 <meta name="description" content="{{ seo_meta.description }}">
 {% if seo_meta.keywords %}<meta name="keywords" content="{{ seo_meta.keywords }}">{% endif %}
 <meta name="robots" content="{{ seo_meta.robots }}">
-<link rel="shortcut icon" href="{{ url_for('static', filename='images/favicon.ico') }}">
-<link rel="icon" href="{{ url_for('static', filename='images/favicon.ico') }}" type="image/x-icon">
+<link rel="shortcut icon" href="{{ url_for('static', filename='images/favicon.ico') }}?v=2">
+<link rel="icon" href="{{ url_for('static', filename='images/favicon.ico') }}?v=2" type="image/x-icon">
 <link rel="stylesheet" href="{{ url_for('theme_static.serve_theme_asset', theme_name='classic', filename='css/index.css') }}?v=1.2.3">
 {% endblock %}
 

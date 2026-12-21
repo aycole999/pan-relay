@@ -201,7 +201,12 @@ function renderAccountsTable(accounts) {
                     </span>
                 </td>
                 <td class="p-3.5 whitespace-nowrap">
-                    <div class="font-bold text-slate-800 dark:text-white text-xs">${escapeHtml(acc.account_name)}</div>
+                    <div class="flex items-center gap-1.5">
+                        <span class="font-bold text-slate-800 dark:text-white text-xs">${escapeHtml(acc.account_name)}</span>
+                        ${acc.account_role === 'ad_source'
+                            ? '<span class="px-1.5 py-0.5 text-[10px] font-semibold rounded-md bg-purple-50 text-purple-700 border border-purple-200 dark:bg-purple-900/40 dark:text-purple-300" title="仅用于存放和发布引流素材包，不参与常规资源转存">引流小号</span>'
+                            : ''}
+                    </div>
                 </td>
                 <td class="p-3.5 text-slate-600 dark:text-slate-300 whitespace-nowrap">
                     ${acc.username ? `<span class="font-medium text-xs">${escapeHtml(acc.username)}</span>` : '<span class="text-slate-400">--</span>'}
@@ -295,11 +300,15 @@ function openAddAccountModal() {
     const title = document.getElementById('accountModalTitle');
     const idInput = document.getElementById('modalAccountId');
     const cloudSelect = document.getElementById('modalCloudName');
+    const roleSelect = document.getElementById('modalAccountRole');
+    const roleHint = document.getElementById('modalRoleHint');
 
     if (!modal || !form) return;
 
     form.reset();
     idInput.value = '';
+    if (roleSelect) roleSelect.value = 'transfer';
+    if (roleHint) roleHint.classList.add('hidden');
     title.innerHTML = '<i class="fas fa-user-plus text-indigo-600"></i> 添加网盘账号';
 
     if (_currentCloudFilter && _currentCloudFilter !== 'ALL' && cloudSelect) {
@@ -319,6 +328,8 @@ function openEditAccountModal(accountId) {
     const title = document.getElementById('accountModalTitle');
     const idInput = document.getElementById('modalAccountId');
     const cloudSelect = document.getElementById('modalCloudName');
+    const roleSelect = document.getElementById('modalAccountRole');
+    const roleHint = document.getElementById('modalRoleHint');
     const nameInput = document.getElementById('modalAccountName');
     const credInput = document.getElementById('modalCredential');
     const priorityInput = document.getElementById('modalPriority');
@@ -330,6 +341,8 @@ function openEditAccountModal(accountId) {
     idInput.value = account.id;
     title.innerHTML = '<i class="fas fa-user-pen text-indigo-600"></i> 编辑网盘账号';
     if (cloudSelect) cloudSelect.value = account.cloud_name;
+    if (roleSelect) roleSelect.value = account.account_role || 'transfer';
+    if (roleHint) roleHint.classList.toggle('hidden', (account.account_role || 'transfer') !== 'ad_source');
     if (nameInput) nameInput.value = account.account_name;
     if (credInput) credInput.value = account.credential;
     if (priorityInput) priorityInput.value = account.priority;
@@ -351,6 +364,7 @@ async function handleAccountFormSubmit(e) {
 
     const id = document.getElementById('modalAccountId').value;
     const cloud_name = document.getElementById('modalCloudName').value;
+    const account_role = (document.getElementById('modalAccountRole')?.value || 'transfer');
     const account_name = document.getElementById('modalAccountName').value.trim();
     let credential = document.getElementById('modalCredential').value.trim();
 
@@ -380,6 +394,7 @@ async function handleAccountFormSubmit(e) {
     try {
         const payload = {
             cloud_name,
+            account_role,
             account_name,
             credential,
             priority,
@@ -959,6 +974,14 @@ function initAccountPoolEvents() {
     if (cloudSelect) {
         cloudSelect.addEventListener('change', (e) => {
             updateModalCredentialHintAndPlaceholder(e.target.value);
+        });
+    }
+
+    const roleSelect = document.getElementById('modalAccountRole');
+    if (roleSelect) {
+        roleSelect.addEventListener('change', (e) => {
+            const roleHint = document.getElementById('modalRoleHint');
+            if (roleHint) roleHint.classList.toggle('hidden', e.target.value !== 'ad_source');
         });
     }
 

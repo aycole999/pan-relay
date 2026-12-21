@@ -179,6 +179,57 @@ def ensure_api_tokens_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_api_tokens_active ON api_tokens(is_active);")
 
 
+def ensure_ad_packages_and_account_role_schema(conn: sqlite3.Connection) -> None:
+    """
+    v5：为 cloud_accounts 增加账号角色 account_role（transfer / ad_source）隔离引流小号，
+    并新增本地引流素材包表 ad_packages 与网盘发布历史表 ad_package_publications。
+    """
+    acc_cols = _columns(conn, "cloud_accounts")
+    if acc_cols and "account_role" not in acc_cols:
+        conn.execute(
+            "ALTER TABLE cloud_accounts ADD COLUMN account_role TEXT NOT NULL DEFAULT 'transfer';"
+        )
+    if acc_cols:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_accounts_role "
+            "ON cloud_accounts(cloud_name, account_role, is_active, is_valid);"
+        )
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS ad_packages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          description TEXT DEFAULT '',
+          is_default INTEGER NOT NULL DEFAULT 0,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS ad_package_publications (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          package_id INTEGER NOT NULL,
+          cloud_name TEXT NOT NULL,
+          account_id INTEGER DEFAULT NULL,
+          account_name TEXT DEFAULT '',
+          remote_dir TEXT DEFAULT '',
+          share_url TEXT DEFAULT '',
+          file_names TEXT DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'success',
+          error_message TEXT DEFAULT NULL,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ad_pub_pkg_time "
+        "ON ad_package_publications(package_id, created_at DESC);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ad_pub_cloud_time "
+        "ON ad_package_publications(cloud_name, created_at DESC);"
+    )
+
+
 MigrationFn = Callable[[sqlite3.Connection], None]
 
 MIGRATIONS: List[Tuple[int, str, MigrationFn]] = [
@@ -186,6 +237,7 @@ MIGRATIONS: List[Tuple[int, str, MigrationFn]] = [
     (2, "旧版 cookie_config 凭据导入账号池", migrate_cookie_config_to_accounts),
     (3, "补齐分享转化统计字段与历史快照表", ensure_share_metrics_schema),
     (4, "新增分级应用令牌表 api_tokens", ensure_api_tokens_schema),
+    (5, "新增账号用途隔离字段与引流素材包发布表", ensure_ad_packages_and_account_role_schema),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

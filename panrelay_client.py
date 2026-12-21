@@ -297,9 +297,82 @@ class PanRelayClient:
             body["account_id"] = int(account_id)
         return self._request("POST", "/api/v1/metrics/sync", json_body=body, timeout=120)
 
-    def list_accounts(self, *, cloud_name: str = "") -> Dict[str, Any]:
-        params = {"cloud_name": cloud_name} if cloud_name else None
-        return self._request("GET", "/api/v1/accounts", params=params)
+    def list_accounts(self, *, cloud_name: str = "", account_role: str = "") -> Dict[str, Any]:
+        params: Dict[str, Any] = {}
+        if cloud_name:
+            params["cloud_name"] = cloud_name
+        if account_role:
+            params["account_role"] = account_role
+        return self._request("GET", "/api/v1/accounts", params=params or None)
+
+    def create_account(
+        self,
+        cloud_name: str,
+        credential: Union[str, Dict[str, Any]],
+        *,
+        account_name: str = "",
+        extra_data: Optional[Union[str, Dict[str, Any]]] = None,
+        account_role: str = "transfer",
+        is_active: bool = True,
+        priority: int = 0,
+        weight: int = 10,
+        test_now: bool = True,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "cloud_name": cloud_name,
+            "credential": credential,
+            "account_role": account_role,
+            "is_active": bool(is_active),
+            "priority": int(priority),
+            "weight": max(1, int(weight)),
+            "test_now": bool(test_now),
+        }
+        if account_name:
+            body["account_name"] = account_name
+        if extra_data is not None:
+            body["extra_data"] = extra_data
+        return self._request("POST", "/api/v1/accounts", json_body=body, timeout=90)
+
+    def update_account(
+        self,
+        account_id: int,
+        *,
+        account_name: Optional[str] = None,
+        credential: Optional[Union[str, Dict[str, Any]]] = None,
+        extra_data: Optional[Union[str, Dict[str, Any]]] = None,
+        account_role: Optional[str] = None,
+        is_active: Optional[bool] = None,
+        priority: Optional[int] = None,
+        weight: Optional[int] = None,
+        test_now: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {}
+        if account_name is not None:
+            body["account_name"] = account_name
+        if credential is not None:
+            body["credential"] = credential
+        if extra_data is not None:
+            body["extra_data"] = extra_data
+        if account_role is not None:
+            body["account_role"] = account_role
+        if is_active is not None:
+            body["is_active"] = bool(is_active)
+        if priority is not None:
+            body["priority"] = int(priority)
+        if weight is not None:
+            body["weight"] = max(1, int(weight))
+        if test_now is not None:
+            body["test_now"] = bool(test_now)
+        return self._request("PUT", f"/api/v1/accounts/{int(account_id)}", json_body=body, timeout=90)
+
+    def test_account(self, account_id: int) -> Dict[str, Any]:
+        return self._request("POST", f"/api/v1/accounts/{int(account_id)}/test", timeout=90)
+
+    def keepalive_accounts(self) -> Dict[str, Any]:
+        return self._request("POST", "/api/v1/accounts/keepalive", timeout=180)
+
+    def delete_account(self, account_id: int) -> Dict[str, Any]:
+        return self._request("DELETE", f"/api/v1/accounts/{int(account_id)}", timeout=60)
 
     # ==================== 删除资源与物理网盘文件（admin） ====================
 
@@ -340,3 +413,249 @@ class PanRelayClient:
         if share_url:
             body["share_url"] = share_url
         return self._request("POST", "/api/v1/netdisk/delete", json_body=body, timeout=120)
+
+    # ==================== 广告文件净化与自定义引流配置（admin） ====================
+
+    def get_ad_filter_config(self) -> Dict[str, Any]:
+        return self._request("GET", "/api/v1/ad-filter-config")
+
+    def update_ad_filter_config(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        keywords: Optional[Union[List[str], str]] = None,
+        add_keywords: Optional[Union[List[str], str]] = None,
+        remove_keywords: Optional[Union[List[str], str]] = None,
+        title_filter_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {}
+        if enabled is not None:
+            body["enabled"] = bool(enabled)
+        if keywords is not None:
+            body["keywords"] = keywords
+        if add_keywords is not None:
+            body["add_keywords"] = add_keywords
+        if remove_keywords is not None:
+            body["remove_keywords"] = remove_keywords
+        if title_filter_mode is not None:
+            body["title_filter_mode"] = str(title_filter_mode).strip()
+        return self._request("PUT", "/api/v1/ad-filter-config", json_body=body)
+
+    def get_custom_ad_config(self) -> Dict[str, Any]:
+        return self._request("GET", "/api/v1/custom-ad-injection-config")
+
+    def update_custom_ad_config(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        ad_share_urls: Optional[Dict[str, str]] = None,
+        cloud_name: str = "",
+        ad_share_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {}
+        if enabled is not None:
+            body["enabled"] = bool(enabled)
+        if ad_share_urls is not None:
+            body["ad_share_urls"] = dict(ad_share_urls)
+        if cloud_name:
+            body["cloud_name"] = cloud_name.strip()
+            body["ad_share_url"] = "" if ad_share_url is None else str(ad_share_url).strip()
+        return self._request("PUT", "/api/v1/custom-ad-injection-config", json_body=body)
+
+    # ==================== 引流素材包与小号一键发布（admin） ====================
+
+    def list_ad_packages(self) -> Dict[str, Any]:
+        return self._request("GET", "/api/v1/ad-packages")
+
+    def save_ad_package_text(self, package_id: int, filename: str, content: str) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/v1/ad-packages/{int(package_id)}/files/text",
+            json_body={"filename": filename, "content": content},
+        )
+
+    def publish_ad_package(
+        self,
+        package_id: int,
+        *,
+        clouds: Optional[Union[List[str], str]] = None,
+        account_id: Optional[int] = None,
+        auto_apply: bool = True,
+        enable_injection: bool = False,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "auto_apply": bool(auto_apply),
+            "enable_injection": bool(enable_injection),
+        }
+        if clouds is not None:
+            body["clouds"] = clouds
+        if account_id is not None:
+            body["account_id"] = int(account_id)
+        return self._request(
+            "POST",
+            f"/api/v1/ad-packages/{int(package_id)}/publish",
+            json_body=body,
+            timeout=180,
+        )
+
+    def manage_ad_package(
+        self,
+        action: str,
+        *,
+        package_id: Optional[int] = None,
+        name: str = "",
+        description: str = "",
+        is_default: bool = False,
+        rel_dir: str = "",
+        folder_name: str = "",
+        rel_path: str = "",
+        new_name: str = "",
+        rel_paths: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"action": str(action).strip()}
+        if package_id is not None:
+            body["package_id"] = int(package_id)
+        if name:
+            body["name"] = name
+        if description:
+            body["description"] = description
+        if is_default:
+            body["is_default"] = True
+        if rel_dir:
+            body["rel_dir"] = rel_dir
+        if folder_name:
+            body["folder_name"] = folder_name
+        if rel_path:
+            body["rel_path"] = rel_path
+        if new_name:
+            body["new_name"] = new_name
+        if rel_paths is not None:
+            body["rel_paths"] = list(rel_paths)
+        return self._request("POST", "/api/v1/ad-packages/manage", json_body=body)
+
+    # ==================== 纯网盘底层原子操作（admin） ====================
+
+    def inspect_share(
+        self,
+        url: str,
+        *,
+        password: str = "",
+        cloud_name: str = "",
+        account_id: Optional[int] = None,
+        max_depth: int = 2,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"url": url, "max_depth": int(max_depth or 2)}
+        if password:
+            body["password"] = password
+        if cloud_name:
+            body["cloud_name"] = cloud_name
+        if account_id is not None:
+            body["account_id"] = int(account_id)
+        return self._request("POST", "/api/v1/netdisk/inspect-share", json_body=body, timeout=60)
+
+    def list_netdisk_dir(
+        self,
+        *,
+        cloud_name: str = "",
+        account_id: Optional[int] = None,
+        dir_path: str = "",
+        resource_id: Optional[int] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"limit": int(limit or 100)}
+        if cloud_name:
+            params["cloud_name"] = cloud_name
+        if account_id is not None:
+            params["account_id"] = int(account_id)
+        if dir_path:
+            params["dir"] = dir_path
+        if resource_id is not None:
+            params["resource_id"] = int(resource_id)
+        return self._request("GET", "/api/v1/netdisk/files", params=params, timeout=60)
+
+    def transfer_share_items(
+        self,
+        url: str,
+        to_dir: str = "",
+        *,
+        cloud_name: str = "",
+        account_id: Optional[int] = None,
+        password: str = "",
+        file_ids: Optional[List[str]] = None,
+        source_dir: str = "",
+        exclude_keywords: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"url": url, "to_dir": to_dir}
+        if cloud_name:
+            body["cloud_name"] = cloud_name
+        if account_id is not None:
+            body["account_id"] = int(account_id)
+        if password:
+            body["password"] = password
+        if file_ids is not None:
+            body["file_ids"] = list(file_ids)
+        if source_dir:
+            body["source_dir"] = source_dir
+        if exclude_keywords is not None:
+            body["exclude_keywords"] = list(exclude_keywords)
+        return self._request("POST", "/api/v1/netdisk/transfer-items", json_body=body, timeout=180)
+
+    def netdisk_file_op(
+        self,
+        action: str,
+        *,
+        cloud_name: str = "",
+        account_id: Optional[int] = None,
+        target: Optional[Union[str, List[str]]] = None,
+        dest_dir: str = "",
+        new_name: str = "",
+        dir_name: str = "",
+        parent_dir: str = "",
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"action": str(action).strip()}
+        if cloud_name:
+            body["cloud_name"] = cloud_name
+        if account_id is not None:
+            body["account_id"] = int(account_id)
+        if target is not None:
+            body["target"] = target
+        if dest_dir:
+            body["dest_dir"] = dest_dir
+        if new_name:
+            body["new_name"] = new_name
+        if dir_name:
+            body["dir_name"] = dir_name
+        if parent_dir:
+            body["parent_dir"] = parent_dir
+        return self._request("POST", "/api/v1/netdisk/file-op", json_body=body, timeout=120)
+
+    def create_netdisk_share(
+        self,
+        file_ids: List[str],
+        *,
+        cloud_name: str = "",
+        account_id: Optional[int] = None,
+        title: str = "",
+        update_resource_id: Optional[int] = None,
+        save_as_resource: bool = False,
+        remark: str = "",
+        apply_as_ad_source: bool = False,
+        enable_injection: bool = False,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "file_ids": list(file_ids),
+            "save_as_resource": bool(save_as_resource),
+            "apply_as_ad_source": bool(apply_as_ad_source),
+            "enable_injection": bool(enable_injection),
+        }
+        if cloud_name:
+            body["cloud_name"] = cloud_name
+        if account_id is not None:
+            body["account_id"] = int(account_id)
+        if title:
+            body["title"] = title
+        if update_resource_id is not None:
+            body["update_resource_id"] = int(update_resource_id)
+        if remark:
+            body["remark"] = remark
+        return self._request("POST", "/api/v1/netdisk/share", json_body=body, timeout=120)

@@ -164,12 +164,12 @@ class ApiV1AndApiOnlyTest(unittest.TestCase):
         # 浏览器访问 GET /api/v1/docs -> 返回 HTML 网页
         resp = self.client.get("/api/v1/docs", headers={"Accept": "text/html"})
         self.assertEqual(200, resp.status_code)
-        self.assertIn("Pan-Relay 开发者 API", resp.get_data(as_text=True))
+        self.assertIn("开发者 API", resp.get_data(as_text=True))
 
         # 独立路径 GET /docs -> 返回 HTML 网页
         resp_docs = self.client.get("/docs")
         self.assertEqual(200, resp_docs.status_code)
-        self.assertIn("Pan-Relay 开发者 API", resp_docs.get_data(as_text=True))
+        self.assertIn("开发者 API", resp_docs.get_data(as_text=True))
 
         # API 客户端请求 format=json -> 返回 JSON
         resp_json = self.client.get("/api/v1/docs?format=json")

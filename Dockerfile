@@ -38,5 +38,5 @@ EXPOSE 5004
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS http://127.0.0.1:5004/api/v1/status || exit 1
 
-# 生产采用单 Worker 多线程 Gunicorn（避免 APScheduler 定时任务与内存限流多份冲突）
-CMD ["gunicorn", "-w", "1", "--threads", "16", "-k", "gthread", "--bind", "0.0.0.0:5004", "--timeout", "180", "app:app"]
+# 生产采用单 Worker 多线程 Gunicorn（避免 APScheduler 定时任务与内存限流多份冲突；300s 超时适配 200MB 视频/压缩包上传）
+CMD ["gunicorn", "-w", "1", "--threads", "16", "-k", "gthread", "--bind", "0.0.0.0:5004", "--timeout", "300", "app:app"]

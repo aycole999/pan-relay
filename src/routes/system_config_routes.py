@@ -164,7 +164,9 @@ def _build_dynamic_transfer_statuses():
     for config in DYNAMIC_TRANSFER_STATUS_CONFIGS:
         cloud_name = config["cloud_name"]
         credential_type = config["credential_type"]
-        accounts = get_accounts_by_cloud(cloud_name)
+        accounts = get_accounts_by_cloud(
+            cloud_name, only_active=False, only_valid=False, account_role="transfer"
+        )
         active_valid = [a for a in accounts if a.get("is_active") == 1 and a.get("is_valid") == 1]
         active_invalid = [a for a in accounts if a.get("is_active") == 1 and a.get("is_valid") != 1]
 
@@ -402,6 +404,13 @@ def system_config_page():
 @token_required
 def cloud_accounts_page():
     return render_template("cloud_accounts.html", active_page="accounts")
+
+
+@system_config_bp.route("/admin/ad-studio", methods=["GET"])
+@token_required
+def ad_studio_page():
+    """独立全宽「引流素材」文件管理器与云端引流小号浏览工作台。"""
+    return render_template("admin_ad_studio.html", active_page="ad_studio")
 
 
 @system_config_bp.route("/admin/api/frontend-display-netdisks", methods=["GET"])
@@ -899,13 +908,15 @@ def save_credential_config():
 @token_required
 def list_accounts_api():
     cloud_name = request.args.get("cloud_name")
-    accounts = get_all_accounts(cloud_name=cloud_name)
+    account_role = request.args.get("account_role") or None
+    accounts = get_all_accounts(cloud_name=cloud_name, account_role=account_role)
 
     total_space = sum(int(a.get("total_space_bytes") or 0) for a in accounts)
     used_space = sum(int(a.get("used_space_bytes") or 0) for a in accounts)
     left_space = sum(int(a.get("left_space_bytes") or 0) for a in accounts)
     active_count = sum(1 for a in accounts if a.get("is_active"))
     valid_count = sum(1 for a in accounts if a.get("is_valid") and a.get("is_active"))
+    ad_source_count = sum(1 for a in accounts if a.get("account_role") == "ad_source")
 
     return jsonify({
         "success": True,
@@ -914,6 +925,7 @@ def list_accounts_api():
             "total_count": len(accounts),
             "active_count": active_count,
             "valid_count": valid_count,
+            "ad_source_count": ad_source_count,
             "total_space_bytes": total_space,
             "used_space_bytes": used_space,
             "left_space_bytes": left_space,
@@ -1708,6 +1720,442 @@ def delete_api_token_route(token_id: int):
     if not ok:
         return jsonify({"success": False, "message": "令牌不存在或删除失败"}), 404
     return jsonify({"success": True, "message": "令牌已吊销并删除"})
+
+
+# ==================== 引流素材包管理与小号一键发布 API ====================
+
+@system_config_bp.route("/admin/api/ad-packages", methods=["GET"])
+@token_required
+def list_ad_packages_api():
+    """列出本地引流素材包、引流专用小号就绪状态、云端可浏览账号及近期发布记录。"""
+    from src.services.ad_package_service import (
+        get_ad_source_account_summary,
+        list_ad_packages,
+        list_cloud_browser_accounts,
+        list_publications,
+    )
+    from src.services.system_config_service import get_site_base_url, get_site_name
+
+    origin_url = request.host_url.rstrip("/")
+    site_url = get_site_base_url() or (origin_url if origin_url.startswith("https://") else "https://pan.aykeji.work")
+    return jsonify({
+        "success": True,
+        "packages": list_ad_packages(auto_seed=True),
+        "ad_source_accounts": get_ad_source_account_summary(),
+        "cloud_browser_accounts": list_cloud_browser_accounts(),
+        "publications": list_publications(limit=25),
+        "custom_ad_config": get_custom_ad_injection_config(),
+        "site_context": {
+            "site_name": get_site_name() or "AY云盘搜",
+            "site_url": site_url,
+        },
+    })
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>/entries", methods=["GET"])
+@token_required
+def list_ad_package_entries_api(pkg_id: int):
+    """列出指定引流包某个子目录下的直接子文件夹与文件（含面包屑与目录树）。"""
+    from src.services.ad_package_service import list_package_entries
+
+    rel_dir = request.args.get("dir", "", type=str)
+    try:
+        payload = list_package_entries(pkg_id, rel_dir=rel_dir)
+    except (LookupError, FileNotFoundError) as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    return jsonify({"success": True, **payload})
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>/folders", methods=["POST"])
+@token_required
+def create_ad_package_folder_api(pkg_id: int):
+    """在指定引流包目录下新建子文件夹。"""
+    from src.services.ad_package_service import create_package_folder
+
+    data = request.get_json(silent=True) or {}
+    try:
+        payload = create_package_folder(
+            pkg_id,
+            rel_dir=data.get("dir", ""),
+            folder_name=data.get("folder_name", ""),
+        )
+    except LookupError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    return jsonify({"success": True, "message": "子文件夹创建成功", **payload}), 201
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>/rename", methods=["POST"])
+@token_required
+def rename_ad_package_entry_api(pkg_id: int):
+    """原地重命名包内文件或子文件夹。"""
+    from src.services.ad_package_service import rename_package_entry
+
+    data = request.get_json(silent=True) or {}
+    try:
+        payload = rename_package_entry(
+            pkg_id,
+            rel_path=data.get("rel_path", ""),
+            new_name=data.get("new_name", ""),
+        )
+    except (LookupError, FileNotFoundError) as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    return jsonify({"success": True, "message": "重命名成功", **payload})
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>/delete-batch", methods=["POST"])
+@token_required
+def delete_ad_package_entries_batch_api(pkg_id: int):
+    """批量删除包内选中的文件与子文件夹。"""
+    from src.services.ad_package_service import delete_package_entries
+
+    data = request.get_json(silent=True) or {}
+    rel_paths = data.get("rel_paths") or []
+    if not isinstance(rel_paths, list) or not rel_paths:
+        return jsonify({"success": False, "message": "请至少选择一个文件或文件夹"}), 400
+    try:
+        res = delete_package_entries(pkg_id, rel_paths)
+    except LookupError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    return jsonify({"success": True, "message": f"已删除 {res['deleted_count']} 项", **res})
+
+
+@system_config_bp.route("/admin/api/ad-packages", methods=["POST"])
+@token_required
+def create_ad_package_api():
+    """新建本地引流素材包（文件夹）。"""
+    from src.services.ad_package_service import create_ad_package
+
+    data = request.get_json(silent=True) or {}
+    try:
+        pkg = create_ad_package(
+            name=data.get("name", ""),
+            description=data.get("description", ""),
+            is_default=bool(data.get("is_default", False)),
+        )
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    return jsonify({"success": True, "message": "引流素材包创建成功", "package": pkg}), 201
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>", methods=["PUT"])
+@token_required
+def update_ad_package_api(pkg_id: int):
+    """更新引流素材包名称、说明或设为默认包。"""
+    from src.services.ad_package_service import update_ad_package
+
+    data = request.get_json(silent=True) or {}
+    try:
+        pkg = update_ad_package(
+            pkg_id,
+            name=data.get("name") if "name" in data else None,
+            description=data.get("description") if "description" in data else None,
+            is_default=bool(data["is_default"]) if "is_default" in data else None,
+        )
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    if not pkg:
+        return jsonify({"success": False, "message": "引流素材包不存在"}), 404
+    return jsonify({"success": True, "message": "引流素材包已更新", "package": pkg})
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>", methods=["DELETE"])
+@token_required
+def delete_ad_package_api(pkg_id: int):
+    """删除引流素材包及其本地素材文件。"""
+    from src.services.ad_package_service import delete_ad_package
+
+    if not delete_ad_package(pkg_id):
+        return jsonify({"success": False, "message": "引流素材包不存在或删除失败"}), 404
+    return jsonify({"success": True, "message": "引流素材包已删除"})
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>/files/text", methods=["POST"])
+@token_required
+def save_ad_package_text_api(pkg_id: int):
+    """在指定引流包（或子目录）内新建或在线编辑 .txt / .md 说明文件。"""
+    from src.services.ad_package_service import save_package_text_file
+
+    data = request.get_json(silent=True) or {}
+    try:
+        pkg = save_package_text_file(
+            pkg_id,
+            filename=data.get("filename", ""),
+            content=data.get("content", ""),
+            rel_dir=data.get("dir", ""),
+        )
+    except LookupError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    return jsonify({"success": True, "message": "文本素材已保存", "package": pkg})
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>/files/upload", methods=["POST"])
+@token_required
+def upload_ad_package_file_api(pkg_id: int):
+    """上传一个或多个素材文件（图片/视频/压缩包/dzip/文本/文档，单文件 <=200MB）到指定引流包目录。"""
+    from src.services.ad_package_service import save_package_uploaded_file
+
+    uploaded_list = request.files.getlist("file") or request.files.getlist("files")
+    uploaded_list = [f for f in uploaded_list if f and f.filename]
+    if not uploaded_list:
+        return jsonify({"success": False, "message": "未检测到上传文件"}), 400
+
+    rel_dir = request.form.get("dir", "")
+    saved_names = []
+    pkg = None
+    try:
+        for uploaded in uploaded_list:
+            pkg = save_package_uploaded_file(pkg_id, uploaded.filename, uploaded.stream, rel_dir=rel_dir)
+            saved_names.append(uploaded.filename)
+    except LookupError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    return jsonify({
+        "success": True,
+        "message": f"已上传 {len(saved_names)} 个素材文件",
+        "uploaded": saved_names,
+        "package": pkg,
+    })
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>/files/<path:filename>", methods=["GET"])
+@token_required
+def read_ad_package_file_api(pkg_id: int, filename: str):
+    """读取/预览引流包内的素材文件（支持子目录相对路径、?format=json 文本读取及视频 Range 流式预览）。"""
+    from flask import send_file
+    from src.services.ad_package_service import TEXT_FILE_EXTS, resolve_package_file_path
+    import os
+
+    try:
+        safe_rel, abs_path, mime_type = resolve_package_file_path(pkg_id, filename)
+    except (LookupError, FileNotFoundError) as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+
+    ext = os.path.splitext(safe_rel)[1].lower()
+    if request.args.get("format") == "json" and ext in TEXT_FILE_EXTS:
+        with open(abs_path, "rb") as fh:
+            raw_bytes = fh.read()
+        return jsonify({
+            "success": True,
+            "filename": safe_rel,
+            "content": raw_bytes.decode("utf-8", errors="replace"),
+        })
+
+    # 安全护栏：仅允许图片/视频/PDF/纯文本内联预览；.html 与压缩包/办公文档强制附件下载并加沙箱 CSP 防同源 XSS
+    safe_inline_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".pdf", ".txt", ".md"}
+    as_attachment = ext not in safe_inline_exts
+    eff_mime = "text/plain; charset=utf-8" if ext in TEXT_FILE_EXTS else mime_type
+    resp = send_file(
+        abs_path,
+        mimetype=eff_mime,
+        as_attachment=as_attachment,
+        download_name=os.path.basename(safe_rel) if as_attachment else None,
+        conditional=True,
+    )
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    if as_attachment or ext in (".html", ".htm", ".svg"):
+        resp.headers["Content-Security-Policy"] = "sandbox"
+    return resp
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>/files/<path:filename>", methods=["DELETE"])
+@token_required
+def delete_ad_package_file_api(pkg_id: int, filename: str):
+    """从引流包内移除指定素材文件或子文件夹。"""
+    from src.services.ad_package_service import delete_package_file
+
+    try:
+        pkg = delete_package_file(pkg_id, filename)
+    except (LookupError, FileNotFoundError) as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    return jsonify({"success": True, "message": f"已删除: {filename}", "package": pkg})
+
+
+# ==================== 云端引流小号实时文件浏览 API ====================
+
+@system_config_bp.route("/admin/api/ad-cloud/accounts/<int:account_id>/list", methods=["GET"])
+@token_required
+def browse_ad_cloud_dir_api(account_id: int):
+    """实时列出百度/迅雷账号云端目录。"""
+    from src.services.ad_package_service import browse_ad_account_dir
+
+    target_dir = request.args.get("dir", "", type=str)
+    res = browse_ad_account_dir(account_id, target_dir=target_dir)
+    return jsonify(res), (200 if res.get("success") else 400)
+
+
+@system_config_bp.route("/admin/api/ad-cloud/accounts/<int:account_id>/mkdir", methods=["POST"])
+@token_required
+def mkdir_ad_cloud_api(account_id: int):
+    """在云端小号当前目录下新建文件夹。"""
+    from src.services.ad_package_service import create_ad_account_folder
+
+    data = request.get_json(silent=True) or {}
+    try:
+        res = create_ad_account_folder(
+            account_id,
+            parent_dir=data.get("parent_dir", ""),
+            folder_name=data.get("folder_name", ""),
+        )
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    return jsonify(res), (200 if res.get("success") else 400)
+
+
+@system_config_bp.route("/admin/api/ad-cloud/accounts/<int:account_id>/upload", methods=["POST"])
+@token_required
+def upload_ad_cloud_file_api(account_id: int):
+    """直接上传轻量文件到云端小号当前目录。"""
+    from src.services.ad_package_service import upload_file_to_ad_account
+
+    uploaded_list = request.files.getlist("file") or request.files.getlist("files")
+    uploaded_list = [f for f in uploaded_list if f and f.filename]
+    if not uploaded_list:
+        return jsonify({"success": False, "message": "未检测到上传文件"}), 400
+
+    target_dir = request.form.get("dir", "")
+    results = []
+    for uploaded in uploaded_list:
+        try:
+            r = upload_file_to_ad_account(account_id, target_dir, uploaded.filename, uploaded.stream)
+        except ValueError as exc:
+            r = {"success": False, "message": f"{uploaded.filename}: {exc}"}
+        results.append(r)
+
+    ok_count = sum(1 for r in results if r.get("success"))
+    msg = (
+        results[0].get("message")
+        if len(results) == 1
+        else f"云端上传完成：成功 {ok_count}/{len(results)} 个文件"
+    )
+    return jsonify({"success": ok_count > 0, "message": msg, "results": results}), (200 if ok_count > 0 else 400)
+
+
+@system_config_bp.route("/admin/api/ad-cloud/accounts/<int:account_id>/share", methods=["POST"])
+@token_required
+def share_ad_cloud_items_api(account_id: int):
+    """为云端小号勾选的文件/文件夹一键生成永久分享链接并可选设为当前引流链接。"""
+    from src.services.ad_package_service import share_ad_account_items
+
+    data = request.get_json(silent=True) or {}
+    res = share_ad_account_items(
+        account_id,
+        file_ids=data.get("file_ids") or [],
+        file_names=data.get("file_names"),
+        remote_dir=data.get("remote_dir", ""),
+        title=data.get("title", ""),
+        auto_apply=bool(data.get("auto_apply", True)),
+        enable_injection=bool(data.get("enable_injection", False)),
+    )
+    return jsonify({
+        **res,
+        "custom_ad_config": get_custom_ad_injection_config(),
+    }), (200 if res.get("success") else 400)
+
+
+@system_config_bp.route("/admin/api/ad-cloud/accounts/<int:account_id>/delete", methods=["POST"])
+@token_required
+def delete_ad_cloud_items_api(account_id: int):
+    """删除云端小号中勾选的文件/文件夹。"""
+    from src.services.ad_package_service import delete_ad_account_items
+
+    data = request.get_json(silent=True) or {}
+    res = delete_ad_account_items(account_id, data.get("targets") or [])
+    return jsonify(res), (200 if res.get("success") else 400)
+
+
+@system_config_bp.route("/admin/api/ad-packages/<int:pkg_id>/publish", methods=["POST"])
+@token_required
+def publish_ad_package_api(pkg_id: int):
+    """使用对应网盘的引流专用小号，将引流包一键上传、生成永久分享链接并自动回填配置。"""
+    from src.services.ad_package_service import (
+        SUPPORTED_PUBLISH_CLOUDS,
+        get_ad_source_account_summary,
+        list_publications,
+        publish_package_to_disk,
+    )
+
+    data = request.get_json(silent=True) or {}
+    raw_clouds = data.get("clouds")
+    if isinstance(raw_clouds, str):
+        clouds = [c["disk_key"] for c in SUPPORTED_PUBLISH_CLOUDS] if raw_clouds.strip().lower() == "all" else [raw_clouds.strip()]
+    elif isinstance(raw_clouds, list) and raw_clouds:
+        clouds = [str(c).strip() for c in raw_clouds if str(c).strip()]
+    elif data.get("cloud_name"):
+        clouds = [str(data["cloud_name"]).strip()]
+    else:
+        clouds = [c["disk_key"] for c in SUPPORTED_PUBLISH_CLOUDS]
+
+    account_id = data.get("account_id")
+    auto_apply = bool(data.get("auto_apply", True))
+    enable_injection = bool(data.get("enable_injection", False))
+    origin_url = request.host_url.rstrip("/")
+
+    results = []
+    for target_cloud in clouds:
+        res = publish_package_to_disk(
+            pkg_id,
+            target_cloud,
+            account_id=int(account_id) if (account_id is not None and len(clouds) == 1) else None,
+            auto_apply=auto_apply,
+            enable_injection=enable_injection,
+            site_url_override=origin_url if origin_url.startswith("https://") else "",
+        )
+        results.append(res)
+
+    ok_count = sum(1 for r in results if r.get("success"))
+    all_ok = ok_count == len(results) and len(results) > 0
+    msg = (
+        f"发布完成：成功 {ok_count}/{len(results)} 个网盘"
+        if len(results) > 1
+        else (results[0].get("message") if results else "未选择发布目标网盘")
+    )
+    return jsonify({
+        "success": ok_count > 0,
+        "all_success": all_ok,
+        "message": msg,
+        "results": results,
+        "ad_source_accounts": get_ad_source_account_summary(),
+        "publications": list_publications(limit=20),
+        "custom_ad_config": get_custom_ad_injection_config(),
+    }), (200 if ok_count > 0 else 400)
+
+
+@system_config_bp.route("/admin/api/ad-packages/publications/<int:pub_id>/apply", methods=["POST"])
+@token_required
+def apply_ad_publication_api(pub_id: int):
+    """将历史某次成功发布的引流链接回滚应用到当前配置。"""
+    from src.services.ad_package_service import apply_publication_link
+
+    res = apply_publication_link(pub_id)
+    return jsonify({
+        **res,
+        "custom_ad_config": get_custom_ad_injection_config(),
+    }), (200 if res.get("success") else 400)
+
+
+@system_config_bp.route("/admin/api/ad-packages/health-check", methods=["POST"])
+@token_required
+def health_check_ad_links_api():
+    """实时免登录测活当前已配置的全部引流源分享链接。"""
+    from src.services.ad_package_service import check_active_ad_links_health
+
+    return jsonify(check_active_ad_links_health())
+
 
 
 

@@ -1,0 +1,390 @@
+{% extends "admin_layout.html" %}
+{% set active_page = 'ad_studio' %}
+
+{% block title %}引流素材工作台 - {{ site_name or 'AY云盘搜' }} 控制台{% endblock %}
+
+{% block head %}
+<style>
+    .explorer-dropzone.is-dragover {
+        border-color: #4f46e5 !important;
+        background-color: rgba(238, 242, 255, 0.72) !important;
+    }
+    .studio-tab-btn.is-active {
+        background-color: #ffffff;
+        color: #1e293b;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+    .tree-item-active {
+        background-color: #eef2ff;
+        color: #4338ca;
+        font-weight: 600;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+    <!-- 顶部标题与全局操作栏 -->
+    <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+        <div>
+            <h1 class="text-xl font-bold tracking-tight text-slate-900 flex items-center gap-2">
+                <i class="fas fa-folder-tree text-indigo-600"></i>
+                <span>引流素材工作台</span>
+            </h1>
+            <p class="text-xs text-slate-500 mt-0.5">双栏本地素材文件管理器（支持多级目录、拖拽上传、变量预览、一稿多盘发布）与云端引流小号实时目录浏览</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+            <span id="studioInjectionStateBadge"
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+                <span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
+                <span>加载中...</span>
+            </span>
+            <button type="button" class="btn btn-outline-secondary btn-sm text-xs px-3"
+                onclick="studioCheckAdLinksHealth(this)">
+                <i class="fas fa-heart-pulse text-emerald-600 mr-1"></i> 测活引流链接
+            </button>
+            <a href="{{ url_for('system_config.cloud_accounts_page') }}" class="btn btn-outline-secondary btn-sm text-xs px-3">
+                <i class="fas fa-user-shield text-purple-600 mr-1"></i> 管理引流小号
+            </a>
+            <a href="{{ url_for('system_config.system_config_page') }}" class="btn btn-outline-primary btn-sm text-xs px-3">
+                <i class="fas fa-sliders-h mr-1"></i> 引流总开关与 8 盘配置
+            </a>
+        </div>
+    </div>
+
+    <!-- 主模式切换条：本地文件管理器 / 云端小号浏览 -->
+    <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="inline-flex p-1 rounded-xl bg-slate-200/70 border border-slate-200/80 gap-1">
+            <button type="button" id="tabBtnLocal"
+                class="studio-tab-btn is-active px-4 py-1.5 rounded-lg text-xs font-semibold text-slate-600 transition-all flex items-center gap-1.5"
+                onclick="switchStudioMode('local')">
+                <i class="fas fa-hard-drive text-indigo-600"></i>
+                <span>本地素材文件管理器</span>
+            </button>
+            <button type="button" id="tabBtnCloud"
+                class="studio-tab-btn px-4 py-1.5 rounded-lg text-xs font-semibold text-slate-600 transition-all flex items-center gap-1.5"
+                onclick="switchStudioMode('cloud')">
+                <i class="fas fa-cloud text-sky-600"></i>
+                <span>云端引流小号浏览</span>
+            </button>
+        </div>
+        <div class="text-[11px] text-slate-400 hidden sm:block">
+            <i class="fas fa-circle-info mr-1 text-indigo-400"></i>
+            本地母版修改后可一键递归发布到百度/迅雷小号；也可切到「云端小号浏览」直接选云端现有文件生成引流链接
+        </div>
+    </div>
+
+    <!-- ====================================================================== -->
+    <!-- TAB 1: 双栏本地引流素材文件管理器 -->
+    <!-- ====================================================================== -->
+    <div id="studioPaneLocal" class="space-y-5">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            <!-- 左侧边栏：引流包目录树 + 小号就绪卡片 -->
+            <aside class="lg:col-span-3 space-y-4">
+                <section class="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
+                    <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+                        <span class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                            <i class="fas fa-boxes-stacked text-indigo-500"></i>
+                            <span>引流素材包</span>
+                        </span>
+                        <button type="button" onclick="studioCreatePackage()"
+                            class="text-xs font-semibold text-indigo-600 hover:text-indigo-700 flex items-center gap-1 cursor-pointer">
+                            <i class="fas fa-plus text-[10px]"></i> 新建包
+                        </button>
+                    </div>
+                    <div id="studioPackageTree" class="p-2.5 space-y-1 max-h-[360px] overflow-y-auto text-xs">
+                        <div class="p-4 text-center text-slate-400">正在加载目录树...</div>
+                    </div>
+                </section>
+
+                <!-- 引流专用小号状态卡 -->
+                <section class="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
+                    <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+                        <span class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                            <i class="fas fa-user-check text-purple-600"></i>
+                            <span>引流专用小号</span>
+                        </span>
+                        <a href="{{ url_for('system_config.cloud_accounts_page') }}"
+                            class="text-[11px] text-slate-400 hover:text-indigo-600">去配置 &rarr;</a>
+                    </div>
+                    <div id="studioSmallAccountsBox" class="p-3 space-y-2.5 text-xs">
+                        <div class="text-slate-400 text-center py-2">加载中...</div>
+                    </div>
+                </section>
+            </aside>
+
+            <!-- 右侧主面板：文件管理器主体 -->
+            <main class="lg:col-span-9 space-y-4">
+                <section class="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
+                    <!-- 工具栏 -->
+                    <div class="px-4 py-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-slate-50/50">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                            <button type="button" class="btn btn-primary btn-xs px-2.5 py-1.5 text-xs"
+                                onclick="studioCreateSubfolder()">
+                                <i class="fas fa-folder-plus mr-1"></i> 新建文件夹
+                            </button>
+                            <button type="button" class="btn btn-outline-primary btn-xs px-2.5 py-1.5 text-xs"
+                                onclick="studioOpenTextEditor('')">
+                                <i class="fas fa-file-circle-plus mr-1"></i> 新建文本
+                            </button>
+                            <label class="btn btn-outline-secondary btn-xs px-2.5 py-1.5 text-xs cursor-pointer mb-0">
+                                <i class="fas fa-cloud-arrow-up mr-1"></i> 上传文件
+                                <input type="file" id="studioMultiUploadInput" multiple
+                                    accept=".txt,.md,.png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.dzip,.zip,.7z,.rar,.pdf,.doc,.docx,.html" class="hidden"
+                                    onchange="studioHandleUploadInput(this)">
+                            </label>
+                            <button type="button" id="studioBatchDelBtn"
+                                class="btn btn-outline-danger btn-xs px-2.5 py-1.5 text-xs hidden"
+                                onclick="studioBatchDeleteSelected()">
+                                <i class="fas fa-trash-can mr-1"></i> 批量删除 (<span id="studioSelectedCount">0</span>)
+                            </button>
+                        </div>
+
+                        <div class="flex items-center gap-1.5">
+                            <button type="button" id="studioSetDefaultBtn"
+                                class="btn btn-outline-secondary btn-xs px-2 py-1 text-[11px] hidden"
+                                onclick="studioSetCurrentPkgDefault()">设为默认包</button>
+                            <button type="button" id="studioRenamePkgBtn"
+                                class="btn btn-outline-secondary btn-xs px-2 py-1 text-[11px]"
+                                onclick="studioRenameCurrentPkg()" title="重命名当前素材包">
+                                <i class="fas fa-pen text-[10px]"></i>
+                            </button>
+                            <button type="button" id="studioDeletePkgBtn"
+                                class="btn btn-outline-danger btn-xs px-2 py-1 text-[11px] hidden"
+                                onclick="studioDeleteCurrentPkg()" title="删除整个素材包">
+                                <i class="fas fa-trash text-[10px]"></i>
+                            </button>
+                            <div class="inline-flex rounded-lg border border-slate-200 bg-white overflow-hidden ml-1">
+                                <button type="button" id="btnViewList" onclick="studioSetViewMode('list')"
+                                    class="px-2 py-1 text-xs bg-indigo-50 text-indigo-600" title="列表视图">
+                                    <i class="fas fa-list"></i>
+                                </button>
+                                <button type="button" id="btnViewGrid" onclick="studioSetViewMode('grid')"
+                                    class="px-2 py-1 text-xs text-slate-500 hover:bg-slate-50" title="缩略图网格视图">
+                                    <i class="fas fa-grip"></i>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 面包屑导航 + 自检状态 -->
+                    <div class="px-4 py-2.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                        <nav id="studioBreadcrumbs" class="flex items-center flex-wrap gap-1 text-xs text-slate-600"></nav>
+                        <div id="studioPkgMetaStats" class="text-[11px] text-slate-400"></div>
+                    </div>
+
+                    <!-- 风控与关键词递归自检条 -->
+                    <div id="studioAuditBanner" class="px-4 pt-3"></div>
+
+                    <!-- 拖拽上传画布 + 文件列表/网格 -->
+                    <div id="studioDropZone"
+                        class="explorer-dropzone relative p-4 min-h-[290px] transition-colors border-2 border-transparent rounded-b-xl">
+                        <div id="studioDragHint"
+                            class="hidden pointer-events-none absolute inset-3 z-20 rounded-xl border-2 border-dashed border-indigo-500 bg-indigo-50/90 flex flex-col items-center justify-center text-indigo-700 gap-2">
+                            <i class="fas fa-cloud-arrow-up text-3xl"></i>
+                            <div class="text-sm font-bold">松开鼠标即可上传到当前目录</div>
+                            <div class="text-xs opacity-80">支持图片 / MP4·MOV 视频 / DZIP·ZIP·7Z·RAR / TXT·MD·PDF·DOCX（单文件 ≤ 200MB）</div>
+                        </div>
+
+                        <div id="studioFilesCanvas">
+                            <div class="p-10 text-center text-xs text-slate-400">正在加载文件列表...</div>
+                        </div>
+                    </div>
+
+                    <!-- 一键小号发布操作条 -->
+                    <div class="px-4 py-3.5 border-t border-slate-100 bg-gradient-to-r from-indigo-50/70 via-sky-50/50 to-white flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                        <div class="space-y-1">
+                            <div class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                                <i class="fas fa-rocket text-indigo-600"></i>
+                                <span>递归发布当前素材包至引流小号（自动新建版本目录并生成永久分享）</span>
+                            </div>
+                            <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer">
+                                <input type="checkbox" id="studioEnableInjectionOnPublish"
+                                    class="rounded border-slate-300 text-indigo-600" checked>
+                                <span>发布成功后自动回填链接并开启「广告引流植入总开关」</span>
+                            </label>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2 shrink-0">
+                            <button type="button" class="btn btn-outline-primary btn-sm text-xs px-3"
+                                onclick="studioPublishCurrent(['baidu'], this)">
+                                <i class="fas fa-paw mr-1"></i> 发布到百度
+                            </button>
+                            <button type="button" class="btn btn-outline-primary btn-sm text-xs px-3"
+                                onclick="studioPublishCurrent(['xunlei'], this)">
+                                <i class="fas fa-feather mr-1"></i> 发布到迅雷
+                            </button>
+                            <button type="button" class="btn btn-primary btn-sm text-xs px-3.5"
+                                onclick="studioPublishCurrent(['baidu', 'xunlei'], this)">
+                                <i class="fas fa-paper-plane mr-1"></i> 一键发布百度 + 迅雷
+                            </button>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- 最近发布记录与一键回滚 -->
+                <section class="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
+                    <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+                        <h3 class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                            <i class="fas fa-clock-rotate-left text-slate-400"></i>
+                            <span>发布历史与一键回滚</span>
+                        </h3>
+                        <span class="text-[11px] text-slate-400">历史有效永久分享链接可随时一键切换回当前配置</span>
+                    </div>
+                    <div id="studioPublicationsBox" class="p-3"></div>
+                </section>
+            </main>
+        </div>
+    </div>
+
+    <!-- ====================================================================== -->
+    <!-- TAB 2: 云端引流小号实时文件浏览 -->
+    <!-- ====================================================================== -->
+    <div id="studioPaneCloud" class="hidden space-y-4">
+        <section class="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
+            <!-- 云端账号选择器与操作栏 -->
+            <div class="p-4 border-b border-slate-100 bg-slate-50/60 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                <div class="flex flex-wrap items-center gap-2">
+                    <label class="text-xs font-bold text-slate-700 shrink-0">选择云端账号：</label>
+                    <select id="cloudBrowserAccountSelect" class="form-control form-control-sm text-xs min-w-[260px]"
+                        onchange="cloudBrowserOnAccountChange()"></select>
+                    <button type="button" class="btn btn-outline-secondary btn-xs px-2.5 py-1.5 text-xs"
+                        onclick="cloudBrowserReload()">
+                        <i class="fas fa-rotate mr-1"></i> 刷新
+                    </button>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-1.5">
+                    <button type="button" class="btn btn-outline-primary btn-xs px-2.5 py-1.5 text-xs"
+                        onclick="cloudBrowserMkdir()">
+                        <i class="fas fa-folder-plus mr-1"></i> 云端新建目录
+                    </button>
+                    <label class="btn btn-outline-secondary btn-xs px-2.5 py-1.5 text-xs cursor-pointer mb-0">
+                        <i class="fas fa-upload mr-1"></i> 上传到此目录
+                        <input type="file" id="cloudBrowserUploadInput" multiple
+                            accept=".txt,.md,.png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.dzip,.zip,.7z,.rar,.pdf,.doc,.docx,.html" class="hidden"
+                            onchange="cloudBrowserUploadFiles(this)">
+                    </label>
+                    <button type="button" id="cloudBrowserShareSelectedBtn"
+                        class="btn btn-primary btn-xs px-3 py-1.5 text-xs"
+                        onclick="cloudBrowserShareSelected(this)">
+                        <i class="fas fa-share-nodes mr-1"></i> 勾选生成永久引流链接 (<span id="cloudSelectedCount">0</span>)
+                    </button>
+                    <button type="button" id="cloudBrowserDeleteSelectedBtn"
+                        class="btn btn-outline-danger btn-xs px-2.5 py-1.5 text-xs hidden"
+                        onclick="cloudBrowserDeleteSelected(this)"
+                        title="迅雷支持直接清理旧目录；百度服务端删除受平台风控可能触发 errno=132">
+                        <i class="fas fa-trash-can mr-1"></i> 删除所选
+                    </button>
+                </div>
+            </div>
+
+            <!-- 云端面包屑 + 自动开启总开关选项 -->
+            <div class="px-4 py-2.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                <nav id="cloudBrowserBreadcrumbs" class="flex items-center flex-wrap gap-1 text-xs text-slate-600"></nav>
+                <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-500 cursor-pointer">
+                    <input type="checkbox" id="cloudShareEnableInjectionCheck" class="rounded border-slate-300 text-indigo-600" checked>
+                    <span>生成永久链接后自动回填并开启引流总开关</span>
+                </label>
+            </div>
+
+            <!-- 云端目录表格 -->
+            <div id="cloudBrowserCanvas" class="p-4 min-h-[320px]">
+                <div class="p-10 text-center text-xs text-slate-400">
+                    请先选择上方的百度或迅雷引流小号查看云端目录
+                </div>
+            </div>
+        </section>
+    </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 分栏实时预览文本编辑弹窗 -->
+<!-- ====================================================================== -->
+<div id="studioTextModal"
+    class="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+    style="display: none;" onclick="if (event.target === this) studioCloseTextModal()">
+    <div class="bg-white rounded-2xl shadow-2xl max-w-5xl w-full border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]">
+        <div class="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between shrink-0">
+            <h3 id="studioTextModalTitle" class="text-sm font-bold text-slate-800 flex items-center gap-2">
+                <i class="fas fa-file-pen text-indigo-600"></i>
+                <span>编辑引流说明文件</span>
+            </h3>
+            <button type="button" class="text-slate-400 hover:text-slate-600" onclick="studioCloseTextModal()">
+                <i class="fas fa-xmark text-base"></i>
+            </button>
+        </div>
+
+        <div class="p-5 space-y-3 text-xs overflow-y-auto flex-1">
+            <div class="flex flex-col sm:flex-row sm:items-center gap-3">
+                <div class="flex-1">
+                    <label class="block font-semibold text-slate-700 mb-1">文件名（支持 .txt / .md，建议用 00- 前缀置顶）</label>
+                    <input type="text" id="studioTextFilename" class="form-control font-mono text-xs"
+                        placeholder="00-资源说明与补链指南.txt">
+                </div>
+                <div class="sm:pt-5 flex items-center gap-1.5 text-[11px] text-slate-500">
+                    <span>点击插入变量：</span>
+                    <button type="button" class="px-2 py-1 rounded bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 font-mono"
+                        onclick="studioInsertPlaceholder('{site_name}')">{site_name}</button>
+                    <button type="button" class="px-2 py-1 rounded bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 font-mono"
+                        onclick="studioInsertPlaceholder('{site_url}')">{site_url}</button>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div class="space-y-1.5">
+                    <div class="flex items-center justify-between">
+                        <span class="font-semibold text-slate-700">原始模板编辑</span>
+                        <span id="studioTextRiskBadge" class="text-[11px] text-emerald-600 font-medium">未发现高风控词</span>
+                    </div>
+                    <textarea id="studioTextContent" rows="15"
+                        class="form-control font-mono text-xs leading-relaxed w-full"
+                        oninput="studioUpdateTextLivePreview()"
+                        placeholder="请输入资源使用说明与补链引导文案..."></textarea>
+                </div>
+
+                <div class="space-y-1.5">
+                    <div class="flex items-center justify-between">
+                        <span class="font-semibold text-slate-700">发布后实际效果预览（变量已替换）</span>
+                        <span class="text-[11px] text-slate-400">用户转存后看到的真实文本</span>
+                    </div>
+                    <pre id="studioTextLivePreview"
+                        class="p-3.5 rounded-xl bg-slate-900 text-slate-100 font-mono text-xs leading-relaxed whitespace-pre-wrap overflow-y-auto h-[324px] border border-slate-800"></pre>
+                </div>
+            </div>
+        </div>
+
+        <div class="px-5 py-3 border-t border-slate-100 bg-slate-50/70 flex justify-end gap-2 shrink-0">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="studioCloseTextModal()">取消</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="studioSaveTextFromModal()">
+                <i class="fas fa-check mr-1"></i> 保存到当前目录
+            </button>
+        </div>
+    </div>
+</div>
+
+<!-- 图片 / 视频预览弹窗 -->
+<div id="studioImgModal"
+    class="fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-4"
+    style="display: none;" onclick="if (event.target === this) studioCloseImgModal()">
+    <div class="bg-white rounded-2xl shadow-2xl max-w-4xl w-full overflow-hidden border border-slate-200">
+        <div class="px-5 py-3 border-b border-slate-100 flex items-center justify-between">
+            <h3 id="studioImgModalTitle" class="text-sm font-bold text-slate-800">媒体预览</h3>
+            <button type="button" class="text-slate-400 hover:text-slate-600" onclick="studioCloseImgModal()">
+                <i class="fas fa-xmark"></i>
+            </button>
+        </div>
+        <div class="p-5 bg-slate-900 flex items-center justify-center">
+            <img id="studioImgPreviewEl" src="" alt="Preview" class="max-h-[72vh] max-w-full rounded-lg object-contain">
+            <video id="studioVideoPreviewEl" src="" controls playsinline class="hidden max-h-[72vh] max-w-full rounded-lg"></video>
+        </div>
+    </div>
+</div>
+
+<div aria-live="polite" aria-atomic="true" id="toastContainer"></div>
+{% endblock %}
+
+{% block scripts %}
+{{ super() }}
+<script src="{{ url_for('static', filename='js/utils.js') }}?v=2.1.5"></script>
+<script src="{{ url_for('static', filename='js/ad_studio.js') }}?v=1.1.1"></script>
+{% endblock %}

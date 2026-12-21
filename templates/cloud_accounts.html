@@ -1,7 +1,7 @@
 {% extends "admin_layout.html" %}
 {% set active_page = 'accounts' %}
 
-{% block title %}网盘账号 - Pan-Relay Console{% endblock %}
+{% block title %}网盘账号 - {{ site_name or 'AY云盘搜' }} 控制台{% endblock %}
 
 {% block content %}
 <div class="max-w-7xl mx-auto space-y-6">
@@ -149,19 +149,31 @@
             </div>
             <form id="accountForm" class="p-6 space-y-4 text-xs">
                 <input type="hidden" id="modalAccountId" value="">
-                <div>
-                    <label class="block text-slate-700 dark:text-slate-300 font-semibold mb-1">网盘平台 *</label>
-                    <select id="modalCloudName" class="form-control w-80 max-w-full" required>
-                        <option value="夸克网盘">夸克网盘 (Cookie)</option>
-                        <option value="百度网盘">百度网盘 (Cookie)</option>
-                        <option value="阿里云盘">阿里云盘 (Refresh Token)</option>
-                        <option value="UC网盘">UC网盘 (Cookie)</option>
-                        <option value="迅雷网盘">迅雷网盘 (Refresh Token / JSON)</option>
-                        <option value="光鸭云盘">光鸭云盘 (Token)</option>
-                        <option value="悟空网盘">悟空网盘 (Cookie)</option>
-                        <option value="移动云盘">移动云盘 (Authorization)</option>
-                    </select>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-slate-700 dark:text-slate-300 font-semibold mb-1">网盘平台 *</label>
+                        <select id="modalCloudName" class="form-control w-full" required>
+                            <option value="夸克网盘">夸克网盘 (Cookie)</option>
+                            <option value="百度网盘">百度网盘 (Cookie)</option>
+                            <option value="阿里云盘">阿里云盘 (Refresh Token)</option>
+                            <option value="UC网盘">UC网盘 (Cookie)</option>
+                            <option value="迅雷网盘">迅雷网盘 (Refresh Token / JSON)</option>
+                            <option value="光鸭云盘">光鸭云盘 (Token)</option>
+                            <option value="悟空网盘">悟空网盘 (Cookie)</option>
+                            <option value="移动云盘">移动云盘 (Authorization)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-slate-700 dark:text-slate-300 font-semibold mb-1">账号用途 *</label>
+                        <select id="modalAccountRole" class="form-control w-full">
+                            <option value="transfer">常规转存主号（参与转存分流）</option>
+                            <option value="ad_source">引流素材专用小号（仅发布引流包）</option>
+                        </select>
+                    </div>
                 </div>
+                <p id="modalRoleHint" class="text-[11px] text-slate-400 -mt-2 hidden">
+                    <i class="fas fa-shield-halved text-purple-500 mr-1"></i>引流专用小号严格不参与常规资源转存，仅用于后台一键上传引流素材包并生成永久分享链接。
+                </p>
                 <div>
                     <label class="block text-slate-700 dark:text-slate-300 font-semibold mb-1">账号别名/备注 *</label>
                     <input type="text" id="modalAccountName" class="form-control" placeholder="如：夸克-主盘-01、百度2号"
@@ -420,5 +432,5 @@
 {% block scripts %}
 {{ super() }}
 <script src="{{ url_for('static', filename='js/utils.js') }}?v=2.1.5"></script>
-<script src="{{ url_for('static', filename='js/cloud_accounts.js') }}?v=1.0.2"></script>
+<script src="{{ url_for('static', filename='js/cloud_accounts.js') }}?v=1.1.0"></script>
 {% endblock %}

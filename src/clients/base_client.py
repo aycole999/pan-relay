@@ -55,6 +55,119 @@ class BasePanClient(ABC):
         """
         return False
 
+    def upload_file(
+        self,
+        local_path: str,
+        target_dir: str,
+        remote_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        将本地轻量文件上传至指定网盘目录（用于引流小号发布引流素材包）。
+        返回格式：{"file_id": ..., "name": ..., "path": ...}，不支持或失败返回 None。
+        """
+        self.last_error = "当前网盘暂不支持后台直传文件"
+        return None
+
+    def create_share_for_files(
+        self,
+        file_ids: List[Any],
+        title: str = "",
+    ) -> Optional[str]:
+        """
+        将指定的一个或多个文件 ID 直接打包生成永久有效分享链接。
+        不支持或失败返回 None。
+        """
+        self.last_error = "当前网盘暂不支持多文件创建永久分享"
+        return None
+
+    def list_dir(
+        self,
+        dir_id_or_path: str = "",
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        """
+        列出网盘指定目录的直接子文件夹与文件（用于云端引流小号或主号文件浏览）。
+        返回格式：{"success": bool, "dir": str, "items": List[dict], "message": str}
+        """
+        self.last_error = "当前网盘暂不支持后台浏览云端目录"
+        return {"success": False, "dir": dir_id_or_path, "items": [], "message": self.last_error}
+
+    def inspect_share(
+        self,
+        share_url: str,
+        password: Optional[str] = None,
+        max_depth: int = 2,
+    ) -> Dict[str, Any]:
+        """
+        在转存前透视外部网盘分享链接内的文件与子目录树（用于 AI 语义识别同行伪装广告）。
+        返回格式：{"success": bool, "items": List[dict], "summary": dict, "message": str}
+        """
+        self.last_error = "当前网盘暂不支持转存前透视分享目录"
+        return {"success": False, "items": [], "summary": {}, "message": self.last_error}
+
+    def rename_file(
+        self,
+        file_id_or_path: str,
+        new_name: str,
+    ) -> Dict[str, Any]:
+        """
+        重命名网盘中的指定文件或文件夹。
+        """
+        self.last_error = "当前网盘暂不支持重命名云端文件"
+        return {"success": False, "message": self.last_error}
+
+    def mkdir(
+        self,
+        parent_dir: str = "",
+        dir_name: str = "",
+    ) -> Dict[str, Any]:
+        """
+        在网盘指定父目录下创建新文件夹。
+        返回格式：{"success": bool, "id": str, "path": str, "name": str, "message": str}
+        """
+        self.last_error = "当前网盘暂不支持创建云端目录"
+        return {"success": False, "id": "", "path": "", "name": dir_name, "message": self.last_error}
+
+    def move_file(
+        self,
+        file_ids_or_paths: Union[str, List[str]],
+        dest_dir: str,
+    ) -> Dict[str, Any]:
+        """
+        将网盘内一个或多个文件/文件夹移动到指定目标目录。
+        """
+        self.last_error = "当前网盘暂不支持移动云端文件"
+        return {"success": False, "message": self.last_error}
+
+    def copy_file_op(
+        self,
+        file_ids_or_paths: Union[str, List[str]],
+        dest_dir: str,
+        new_name: str = "",
+    ) -> Dict[str, Any]:
+        """
+        在网盘内部复制一个或多个文件/文件夹到指定目标目录。
+        """
+        self.last_error = "当前网盘暂不支持同盘复制云端文件"
+        return {"success": False, "message": self.last_error}
+
+    def transfer_share_items(
+        self,
+        share_url: str,
+        to_dir: str = "",
+        *,
+        file_ids: Optional[List[str]] = None,
+        source_dir: str = "",
+        exclude_keywords: Optional[List[str]] = None,
+        password: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        纯原子转存：将外部网盘分享链接中的全部或指定文件/子目录转存到自有网盘的指定目录
+        （不自动创建分享、不自动入库、不强行改写目录结构，由调用方自由编排）。
+        """
+        self.last_error = "当前网盘暂不支持按指定子项精准转存"
+        return {"success": False, "transferred_ids": [], "transferred_names": [], "skipped_names": [], "message": self.last_error}
+
     def get_user_and_space_info(self) -> dict:
         """
         探测账号有效性并获取用户信息与空间容量配额。

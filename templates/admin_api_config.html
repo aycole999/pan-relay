@@ -2,7 +2,7 @@
 {% set active_page = 'config_api' %}
 {% set current_tab = current_tab or 'config' %}
 
-{% block title %}开放 API 配置 - Pan-Relay Console{% endblock %}
+{% block title %}开放 API 配置 - {{ site_name or 'AY云盘搜' }} 控制台{% endblock %}
 
 {% block content %}
 <div id="apiConfigContainer" class="{{ 'max-w-7xl' if current_tab in ('docs', 'agent') else 'max-w-4xl' }} mx-auto space-y-6 transition-[max-width] duration-200">
@@ -1014,7 +1014,7 @@ curl -X POST "http://localhost:5004/api/v1/transfer" \
                     <i class="fas fa-robot"></i>
                     <span>人机通用 CLI + 双传输 MCP Server + 分级令牌授权</span>
                 </div>
-                <h2 class="text-xl sm:text-2xl font-bold tracking-tight">Pan-Relay CLI &amp; MCP 接入指南</h2>
+                <h2 class="text-xl sm:text-2xl font-bold tracking-tight">{{ site_name or 'AY云盘搜' }} CLI &amp; MCP 接入指南</h2>
                 <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">
                     一份应用令牌（<code class="font-mono text-amber-300">pr_xxx</code>）通吃 REST API、命令行工具 <code class="font-mono text-emerald-300">panrelay</code> 与 MCP 服务 <code class="font-mono text-sky-300">panrelay-mcp</code>。支持本机个人直连，也支持按人签发最小权限令牌对外安全分发，且永不暴露网盘 Cookie/Token 或删除能力。
                 </p>
@@ -1197,9 +1197,9 @@ panrelay metrics sync --force</pre>
                 </div>
             </div>
 
-            <!-- 11 个 MCP 工具速查表 -->
+            <!-- 24 个 MCP 工具速查表 -->
             <div>
-                <h4 class="text-xs font-bold text-slate-800 mb-2">已内置 MCP 工具清单（共 11 个，删除类工具严格限定 admin 权限并标注破坏性提示）</h4>
+                <h4 class="text-xs font-bold text-slate-800 mb-2">已内置 MCP 工具清单（共 24 个，底层网盘原语、删除与配置类工具严格限定 admin 权限）</h4>
                 <div class="overflow-x-auto rounded-xl border border-slate-200/80">
                     <table class="w-full text-left text-xs">
                         <thead class="bg-slate-50 text-slate-500 border-b border-slate-200/80">
@@ -1220,8 +1220,21 @@ panrelay metrics sync --force</pre>
                             <tr><td class="px-3 py-2 font-mono text-slate-800">pan_get_resource_metrics</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-sky-600">metrics</td><td class="px-3 py-2 text-slate-600">查看单条资源的历史转化快照序列</td></tr>
                             <tr><td class="px-3 py-2 font-mono text-slate-800">pan_sync_share_metrics</td><td class="px-3 py-2 text-amber-700">同步</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">触发从百度/迅雷/夸克批量拉取最新分享浏览/转存数</td></tr>
                             <tr><td class="px-3 py-2 font-mono text-slate-800">pan_list_accounts</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">查看脱敏后的网盘账号健康状态与剩余空间配额</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_inspect_share</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">不转存透视外部百度/迅雷分享链接的完整文件与子目录树</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_list_netdisk_dir</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">实时浏览自有网盘（主号/小号或按 <code class="font-mono">resource_id</code>）目录内容</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_transfer_share_items</td><td class="px-3 py-2 text-amber-700">写入</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">按指定 <code class="font-mono">file_ids</code> 或 <code class="font-mono">exclude_keywords</code> 将外部分享精准转存到指定目标目录</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_netdisk_file_op</td><td class="px-3 py-2 text-amber-700">写入</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">网盘底层目录/文件原子操作：<code class="font-mono">mkdir</code> / <code class="font-mono">rename</code> / <code class="font-mono">move</code> / <code class="font-mono">copy</code></td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_create_netdisk_share</td><td class="px-3 py-2 text-amber-700">写入</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">对自有网盘指定文件或目录生成永久分享链接（可选入库、更新资源或设为引流源）</td></tr>
                             <tr><td class="px-3 py-2 font-mono text-slate-800">pan_delete_resource</td><td class="px-3 py-2 text-rose-600">删除</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">按 <code class="font-mono">resource_id</code> 删除库内资源，传 <code class="font-mono">delete_netdisk_file=True</code> 先删物理网盘文件（失败默认保库并报真实原因）</td></tr>
                             <tr><td class="px-3 py-2 font-mono text-slate-800">pan_delete_netdisk_file</td><td class="px-3 py-2 text-rose-600">删除</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">按 <code class="font-mono">cloud_name</code> + <code class="font-mono">file_id</code> 直接删除物理网盘文件/文件夹（适合清理库外或孤儿文件）</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_get_ad_filter_config</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">查看转存广告文件净化的开关状态、过滤关键词列表与标题匹配模式</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_update_ad_filter_config</td><td class="px-3 py-2 text-amber-700">配置</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">开关广告文件净化、全量替换或增量增删关键词（<code class="font-mono">add_keywords</code> / <code class="font-mono">remove_keywords</code>）</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_get_custom_ad_config</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">查看自定义引流广告植入总开关及各网盘独立引流分享链接</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_update_custom_ad_config</td><td class="px-3 py-2 text-amber-700">配置</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">开关自定义引流植入并按网盘局部设置/清空引流链接（内置跨盘防串台校验）</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_list_ad_packages</td><td class="px-3 py-2 text-slate-500">只读</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">查看本地引流素材包、风控自检、引流专用小号状态及发布历史</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_save_ad_package_text</td><td class="px-3 py-2 text-amber-700">配置</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">在线新建或编辑引流包内 <code class="font-mono">.txt/.md</code> 说明文案（支持占位符）</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_manage_ad_package</td><td class="px-3 py-2 text-amber-700">配置</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">新建引流包、读包内文本、建子目录、重命名与删除包内文件/目录</td></tr>
+                            <tr><td class="px-3 py-2 font-mono text-slate-800">pan_publish_ad_package</td><td class="px-3 py-2 text-amber-700">写入</td><td class="px-3 py-2 font-mono text-amber-700">admin</td><td class="px-3 py-2 text-slate-600">用引流专用小号自动建版本目录、上传文件、生成永久分享并回填配置</td></tr>
                         </tbody>
                     </table>
                 </div>

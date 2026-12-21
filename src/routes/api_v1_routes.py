@@ -20,7 +20,10 @@ from src.services.link_checker import (
 from src.services.temp_share_service import resolve_view_url
 from src.services.resource_service import delete_resource_with_report, list_resources
 from src.services.system_config_service import (
+    DEFAULT_AD_SHARE_URLS,
+    get_ad_filter_config,
     get_api_mode_config,
+    get_custom_ad_injection_config,
     get_search_api_scope,
     get_search_api_limit,
     get_search_api_scope_lock,
@@ -28,6 +31,8 @@ from src.services.system_config_service import (
     get_transfer_api_key,
     is_public_search_api_enabled,
     get_security_config,
+    save_ad_filter_config,
+    save_custom_ad_injection_config,
 )
 from src.services.security_service import (
     check_request_security,
@@ -73,9 +78,21 @@ def api_status():
             "resources": "/api/v1/resources",
             "resource_delete": "/api/v1/resources/<id>",
             "netdisk_delete": "/api/v1/netdisk/delete",
+            "netdisk_inspect_share": "/api/v1/netdisk/inspect-share",
+            "netdisk_files": "/api/v1/netdisk/files",
+            "netdisk_transfer_items": "/api/v1/netdisk/transfer-items",
+            "netdisk_file_op": "/api/v1/netdisk/file-op",
+            "netdisk_share": "/api/v1/netdisk/share",
             "metrics": "/api/v1/metrics",
             "metrics_sync": "/api/v1/metrics/sync",
             "accounts": "/api/v1/accounts",
+            "account_detail": "/api/v1/accounts/<id>",
+            "account_test": "/api/v1/accounts/<id>/test",
+            "accounts_keepalive": "/api/v1/accounts/keepalive",
+            "ad_filter_config": "/api/v1/ad-filter-config",
+            "custom_ad_injection_config": "/api/v1/custom-ad-injection-config",
+            "ad_packages": "/api/v1/ad-packages",
+            "ad_packages_manage": "/api/v1/ad-packages/manage",
             "docs": "/api/v1/docs",
         },
     })
@@ -612,6 +629,50 @@ def api_auth_me():
     })
 
 
+def _serialize_safe_account(acc: dict) -> dict:
+    """将账号记录序列化为脱敏结构（绝不暴露明文 credential / extra_data）。"""
+    return {
+        "id": acc.get("id"),
+        "cloud_name": acc.get("cloud_name") or "",
+        "account_name": acc.get("account_name") or "",
+        "account_role": acc.get("account_role") or "transfer",
+        "username": acc.get("username") or "",
+        "is_active": bool(acc.get("is_active")),
+        "is_valid": bool(acc.get("is_valid")),
+        "invalid_reason": acc.get("invalid_reason") or "",
+        "priority": int(acc.get("priority") or 0),
+        "weight": int(acc.get("weight") or 10),
+        "vip_status": int(acc.get("vip_status") or 0),
+        "transferred_count": int(acc.get("transferred_count") or 0),
+        "has_credential": bool(str(acc.get("credential") or "").strip()),
+        "total_space_bytes": int(acc.get("total_space_bytes") or 0),
+        "used_space_bytes": int(acc.get("used_space_bytes") or 0),
+        "left_space_bytes": int(acc.get("left_space_bytes") or 0),
+        "last_checked_at": str(acc["last_checked_at"]) if acc.get("last_checked_at") else None,
+        "last_used_at": str(acc["last_used_at"]) if acc.get("last_used_at") else None,
+    }
+
+
+def _normalize_credential_input(raw_cred) -> str:
+    """将字符串或字典形式的网盘凭证统一规范化为字符串（不记录明文日志）。"""
+    if raw_cred is None:
+        return ""
+    if isinstance(raw_cred, dict):
+        if not raw_cred:
+            return ""
+        return json.dumps(raw_cred, ensure_ascii=False)
+    return str(raw_cred).strip()
+
+
+def _invalidate_account_runtime_caches(account_id: int) -> None:
+    """凭证变更或账号删除后立即清理进程内令牌轮换缓存，避免旧失效令牌反写覆盖。"""
+    from src.clients.aliyun_client import invalidate_aliyun_account_cache
+    from src.clients.xunlei_client import invalidate_xunlei_account_cache
+
+    invalidate_xunlei_account_cache(account_id)
+    invalidate_aliyun_account_cache(account_id)
+
+
 @api_v1_bp.route("/accounts", methods=["GET"])
 def api_list_accounts():
     """查看网盘账号池脱敏状态与剩余空间（仅限 admin 权限，绝不返回 Cookie/Token）。"""
@@ -619,27 +680,332 @@ def api_list_accounts():
     if not auth_ok:
         return jsonify({"success": False, "message": auth_err}), auth_status
 
-    from src.db.accounts import get_all_accounts
+    from src.db.accounts import VALID_ACCOUNT_ROLES, get_all_accounts
+    from src.utils.netdisk_utils import normalize_cloud_name
 
-    cloud_name = request.args.get("cloud_name", "", type=str).strip() or None
-    raw_accounts = get_all_accounts(cloud_name=cloud_name)
-    safe_accounts = []
-    for acc in raw_accounts:
-        safe_accounts.append({
-            "id": acc.get("id"),
-            "cloud_name": acc.get("cloud_name") or "",
-            "account_name": acc.get("account_name") or "",
-            "username": acc.get("username") or "",
-            "is_active": bool(acc.get("is_active")),
-            "is_valid": bool(acc.get("is_valid")),
-            "priority": int(acc.get("priority") or 0),
-            "vip_status": int(acc.get("vip_status") or 0),
-            "total_space_bytes": int(acc.get("total_space_bytes") or 0),
-            "used_space_bytes": int(acc.get("used_space_bytes") or 0),
-            "left_space_bytes": int(acc.get("left_space_bytes") or 0),
-            "last_checked_at": str(acc["last_checked_at"]) if acc.get("last_checked_at") else None,
-        })
+    raw_cloud = request.args.get("cloud_name", "", type=str).strip()
+    cloud_name = (normalize_cloud_name(raw_cloud) or raw_cloud) if raw_cloud else None
+    raw_role = request.args.get("account_role", "", type=str).strip().lower()
+    if raw_role and raw_role not in VALID_ACCOUNT_ROLES:
+        return jsonify({
+            "success": False,
+            "message": f"无效的 account_role='{raw_role}'，仅支持 {', '.join(VALID_ACCOUNT_ROLES)}",
+        }), 400
+    account_role = raw_role or None
+
+    raw_accounts = get_all_accounts(cloud_name=cloud_name, account_role=account_role)
+    safe_accounts = [_serialize_safe_account(acc) for acc in raw_accounts]
     return jsonify({"success": True, "data": {"accounts": safe_accounts, "total": len(safe_accounts)}})
+
+
+@api_v1_bp.route("/accounts", methods=["POST"])
+def api_create_account():
+    """新增网盘账号并可选立即同步测活（仅限 admin 权限；响应与审计日志绝不回显明文凭据）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.db.accounts import VALID_ACCOUNT_ROLES, create_account, get_account_by_id
+    from src.services.account_pool_manager import CLOUD_CLIENT_MAP, AccountPoolManager
+    from src.utils.netdisk_utils import normalize_cloud_name
+
+    raw_cloud = str(data.get("cloud_name") or "").strip()
+    cloud_name = normalize_cloud_name(raw_cloud) or raw_cloud
+    if cloud_name not in CLOUD_CLIENT_MAP:
+        return jsonify({
+            "success": False,
+            "message": f"不支持的网盘平台: {raw_cloud or '(空)'}，支持列表: {', '.join(CLOUD_CLIENT_MAP.keys())}",
+        }), 400
+
+    credential = _normalize_credential_input(data.get("credential"))
+    if not credential:
+        return jsonify({"success": False, "message": "缺少必填参数: credential（账号凭证不能为空）"}), 400
+
+    raw_role = str(data.get("account_role") or "transfer").strip().lower()
+    if raw_role not in VALID_ACCOUNT_ROLES:
+        return jsonify({
+            "success": False,
+            "message": f"无效的 account_role='{raw_role}'，仅支持 {', '.join(VALID_ACCOUNT_ROLES)}",
+        }), 400
+
+    try:
+        priority = int(data.get("priority", 0))
+        weight = max(1, int(data.get("weight", 10)))
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "message": "priority 或 weight 必须为整数"}), 400
+
+    account_name = str(data.get("account_name") or "").strip() or f"{cloud_name}-账号"
+    extra_data = data.get("extra_data")
+    if isinstance(extra_data, dict):
+        extra_data = json.dumps(extra_data, ensure_ascii=False)
+    elif extra_data is not None:
+        extra_data = str(extra_data).strip()
+
+    is_active = bool(data.get("is_active", True))
+    account_id = create_account({
+        "cloud_name": cloud_name,
+        "account_name": account_name,
+        "credential": credential,
+        "extra_data": extra_data,
+        "account_role": raw_role,
+        "is_active": is_active,
+        "priority": priority,
+        "weight": weight,
+    })
+    if not account_id:
+        return jsonify({"success": False, "message": "创建网盘账号失败"}), 500
+
+    test_now = bool(data.get("test_now", True))
+    test_result = {"tested": False}
+    if test_now:
+        ok, test_msg, info = AccountPoolManager.get_instance().inspect_and_refresh_account(account_id)
+        test_result = {"tested": True, "ok": bool(ok), "message": test_msg, "info": info}
+
+    created = get_account_by_id(account_id) or {}
+    record_log(
+        log_type="api",
+        action="api.v1.accounts.create",
+        query_text=f"#{account_id} [{cloud_name}] {account_name} role={raw_role} test_now={test_now}",
+        status_code=200,
+        result_count=1,
+    )
+    msg = "账号创建成功"
+    if test_now:
+        msg += f"；即时测活{'通过' if test_result.get('ok') else '未通过'}：{test_result.get('message', '')}"
+    return jsonify({
+        "success": True,
+        "message": msg,
+        "data": {
+            "account": _serialize_safe_account(created),
+            "test_result": test_result,
+        },
+    })
+
+
+@api_v1_bp.route("/accounts/<int:account_id>", methods=["PUT", "PATCH"])
+def api_update_account(account_id: int):
+    """局部更新网盘账号凭证或属性（仅限 admin 权限；换凭证自动清缓存并默认立即测活，绝不回显明文凭据）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.db.accounts import VALID_ACCOUNT_ROLES, get_account_by_id, update_account
+    from src.services.account_pool_manager import AccountPoolManager
+    from src.utils.netdisk_utils import normalize_cloud_name
+
+    existing = get_account_by_id(account_id)
+    if not existing:
+        return jsonify({"success": False, "message": f"账号 #{account_id} 不存在"}), 404
+
+    if "cloud_name" in data and str(data.get("cloud_name") or "").strip():
+        req_cloud = normalize_cloud_name(str(data["cloud_name"]).strip()) or str(data["cloud_name"]).strip()
+        if req_cloud != existing.get("cloud_name"):
+            return jsonify({
+                "success": False,
+                "message": f"不支持直接变更账号所属网盘平台（当前为 {existing.get('cloud_name')}），请新建对应平台账号",
+            }), 400
+
+    update_fields = {}
+    credential_changed = False
+
+    if "account_name" in data and data["account_name"] is not None:
+        clean_name = str(data["account_name"]).strip()
+        if not clean_name:
+            return jsonify({"success": False, "message": "account_name 不能为空"}), 400
+        update_fields["account_name"] = clean_name
+
+    if "credential" in data and data["credential"] is not None:
+        new_cred = _normalize_credential_input(data["credential"])
+        if not new_cred:
+            return jsonify({
+                "success": False,
+                "message": "credential 不能为空；如需保留现有凭据请勿传入 credential 字段",
+            }), 400
+        update_fields["credential"] = new_cred
+        update_fields["is_valid"] = 1
+        update_fields["invalid_reason"] = ""
+        credential_changed = True
+
+    if "extra_data" in data and data["extra_data"] is not None:
+        extra_val = data["extra_data"]
+        if isinstance(extra_val, dict):
+            extra_val = json.dumps(extra_val, ensure_ascii=False)
+        else:
+            extra_val = str(extra_val).strip()
+        update_fields["extra_data"] = extra_val
+        credential_changed = True
+
+    if "account_role" in data and data["account_role"] is not None:
+        raw_role = str(data["account_role"]).strip().lower()
+        if raw_role not in VALID_ACCOUNT_ROLES:
+            return jsonify({
+                "success": False,
+                "message": f"无效的 account_role='{raw_role}'，仅支持 {', '.join(VALID_ACCOUNT_ROLES)}",
+            }), 400
+        update_fields["account_role"] = raw_role
+
+    if "is_active" in data and data["is_active"] is not None:
+        update_fields["is_active"] = bool(data["is_active"])
+
+    if "priority" in data and data["priority"] is not None:
+        try:
+            update_fields["priority"] = int(data["priority"])
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "priority 必须为整数"}), 400
+
+    if "weight" in data and data["weight"] is not None:
+        try:
+            update_fields["weight"] = max(1, int(data["weight"]))
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "weight 必须为正整数"}), 400
+
+    if not update_fields:
+        return jsonify({"success": False, "message": "未提供任何可更新的账号字段"}), 400
+
+    if not update_account(account_id, update_fields):
+        return jsonify({"success": False, "message": "更新账号失败"}), 500
+
+    if credential_changed:
+        _invalidate_account_runtime_caches(account_id)
+
+    raw_test_now = data.get("test_now")
+    test_now = credential_changed if raw_test_now is None else bool(raw_test_now)
+    test_result = {"tested": False}
+    if test_now:
+        ok, test_msg, info = AccountPoolManager.get_instance().inspect_and_refresh_account(account_id)
+        test_result = {"tested": True, "ok": bool(ok), "message": test_msg, "info": info}
+
+    updated = get_account_by_id(account_id) or {}
+    updated_field_names = [k for k in update_fields.keys() if k not in ("is_valid", "invalid_reason")]
+    record_log(
+        log_type="api",
+        action="api.v1.accounts.update",
+        query_text=f"#{account_id} [{existing.get('cloud_name')}] fields={updated_field_names} test_now={test_now}",
+        status_code=200,
+        result_count=1,
+    )
+    msg = "账号更新成功"
+    if test_now:
+        msg += f"；即时测活{'通过' if test_result.get('ok') else '未通过'}：{test_result.get('message', '')}"
+    return jsonify({
+        "success": True,
+        "message": msg,
+        "data": {
+            "account": _serialize_safe_account(updated),
+            "updated_fields": updated_field_names,
+            "test_result": test_result,
+        },
+    })
+
+
+@api_v1_bp.route("/accounts/<int:account_id>/test", methods=["POST"])
+def api_test_account(account_id: int):
+    """立即对单个网盘账号执行测活、token 续期与剩余空间探测（仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.db.accounts import get_account_by_id
+    from src.services.account_pool_manager import AccountPoolManager
+
+    existing = get_account_by_id(account_id)
+    if not existing:
+        return jsonify({"success": False, "message": f"账号 #{account_id} 不存在"}), 404
+
+    ok, msg, info = AccountPoolManager.get_instance().inspect_and_refresh_account(account_id)
+    updated = get_account_by_id(account_id) or {}
+    record_log(
+        log_type="api",
+        action="api.v1.accounts.test",
+        query_text=f"#{account_id} [{existing.get('cloud_name')}] ok={bool(ok)}",
+        status_code=200,
+        error_message=None if ok else msg,
+        result_count=1 if ok else 0,
+    )
+    return jsonify({
+        "success": True,
+        "message": msg,
+        "data": {
+            "ok": bool(ok),
+            "account": _serialize_safe_account(updated),
+            "info": info,
+        },
+    })
+
+
+@api_v1_bp.route("/accounts/keepalive", methods=["POST"])
+def api_keepalive_accounts():
+    """对所有启用中的网盘账号执行全量保活续期与空间刷新（仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.account_pool_manager import AccountPoolManager
+
+    res = AccountPoolManager.get_instance().keepalive_all_accounts()
+    record_log(
+        log_type="api",
+        action="api.v1.accounts.keepalive",
+        query_text=f"checked={res.get('total_checked', 0)} refreshed={res.get('refreshed', 0)} failed={res.get('failed', 0)}",
+        status_code=200,
+        result_count=int(res.get("refreshed") or 0),
+    )
+    return jsonify({
+        "success": True,
+        "message": f"账号保活完成：共检查 {res.get('total_checked', 0)} 个，正常 {res.get('refreshed', 0)} 个，异常 {res.get('failed', 0)} 个",
+        "data": res,
+    })
+
+
+@api_v1_bp.route("/accounts/<int:account_id>", methods=["DELETE"])
+def api_delete_account(account_id: int):
+    """删除指定网盘账号并清理进程内令牌缓存（仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.db.accounts import delete_account, get_account_by_id
+
+    existing = get_account_by_id(account_id)
+    if not existing:
+        return jsonify({"success": False, "message": f"账号 #{account_id} 不存在"}), 404
+
+    if not delete_account(account_id):
+        return jsonify({"success": False, "message": "删除账号失败"}), 500
+
+    _invalidate_account_runtime_caches(account_id)
+    record_log(
+        log_type="api",
+        action="api.v1.accounts.delete",
+        query_text=f"#{account_id} [{existing.get('cloud_name')}] {existing.get('account_name')}",
+        status_code=200,
+        result_count=1,
+    )
+    return jsonify({
+        "success": True,
+        "message": f"已删除账号 #{account_id} ({existing.get('cloud_name')} / {existing.get('account_name')})",
+        "data": {
+            "deleted_id": account_id,
+            "cloud_name": existing.get("cloud_name") or "",
+            "account_name": existing.get("account_name") or "",
+            "account_role": existing.get("account_role") or "transfer",
+        },
+    })
 
 
 @api_v1_bp.route("/metrics/sync", methods=["POST"])
@@ -910,6 +1276,654 @@ def api_delete_netdisk_file():
     })
 
 
+_AD_DISK_KEY_MAP = {
+    "quark": "quark", "夸克网盘": "quark", "夸克": "quark",
+    "uc": "uc", "uc网盘": "uc", "uc云盘": "uc",
+    "baidu": "baidu", "百度网盘": "baidu", "百度": "baidu",
+    "aliyun": "aliyun", "阿里云盘": "aliyun", "阿里": "aliyun", "alipan": "aliyun",
+    "xunlei": "xunlei", "迅雷网盘": "xunlei", "迅雷": "xunlei",
+    "caiyun": "caiyun", "移动云盘": "caiyun", "和彩云": "caiyun", "mobile": "caiyun",
+    "guangya": "guangya", "光鸭云盘": "guangya", "光雅网盘": "guangya", "光雅": "guangya",
+    "wukong": "wukong", "悟空网盘": "wukong", "悟空": "wukong",
+}
+
+
+def _parse_keyword_list(raw):
+    """兼容数组或换行/逗号分隔字符串，解析并标准化关键词列表。"""
+    if isinstance(raw, str):
+        normalized = raw.replace("\r\n", "\n").replace("，", ",").replace(",", "\n")
+        return [w.strip().lower() for w in normalized.split("\n") if w.strip()]
+    if isinstance(raw, list):
+        return [str(w).strip().lower() for w in raw if str(w).strip()]
+    return None
+
+
+@api_v1_bp.route("/ad-filter-config", methods=["GET"])
+def api_get_ad_filter_config():
+    """获取转存广告文件净化配置（仅限 admin 权限）。"""
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    return jsonify({"success": True, "data": get_ad_filter_config()})
+
+
+@api_v1_bp.route("/ad-filter-config", methods=["PUT", "POST"])
+def api_update_ad_filter_config():
+    """更新转存广告文件净化配置（仅限 admin 权限；支持全量替换或增量增删关键词）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    current = get_ad_filter_config()
+    enabled = current["enabled"]
+    if "enabled" in data and data["enabled"] is not None:
+        if not isinstance(data["enabled"], bool):
+            return jsonify({"success": False, "message": "enabled 必须为布尔值"}), 400
+        enabled = data["enabled"]
+
+    title_filter_mode = current.get("title_filter_mode", "loose")
+    if "title_filter_mode" in data and data["title_filter_mode"] is not None:
+        raw_mode = str(data["title_filter_mode"]).strip().lower()
+        if raw_mode not in ("strict", "loose", "off"):
+            return jsonify({"success": False, "message": "title_filter_mode 仅支持 strict / loose / off"}), 400
+        title_filter_mode = raw_mode
+
+    if "keywords" in data and data["keywords"] is not None:
+        parsed_kw = _parse_keyword_list(data["keywords"])
+        if parsed_kw is None:
+            return jsonify({"success": False, "message": "keywords 必须为字符串列表或文本"}), 400
+        keywords = parsed_kw
+    else:
+        keywords = list(current.get("keywords") or [])
+
+    if "add_keywords" in data and data["add_keywords"] is not None:
+        add_list = _parse_keyword_list(data["add_keywords"])
+        if add_list is None:
+            return jsonify({"success": False, "message": "add_keywords 必须为字符串列表或文本"}), 400
+        keywords.extend(add_list)
+
+    if "remove_keywords" in data and data["remove_keywords"] is not None:
+        remove_list = _parse_keyword_list(data["remove_keywords"])
+        if remove_list is None:
+            return jsonify({"success": False, "message": "remove_keywords 必须为字符串列表或文本"}), 400
+        remove_set = set(remove_list)
+        keywords = [kw for kw in keywords if kw not in remove_set]
+
+    ok = save_ad_filter_config({
+        "enabled": enabled,
+        "keywords": keywords,
+        "title_filter_mode": title_filter_mode,
+    })
+    if not ok:
+        return jsonify({"success": False, "message": "广告文件净化配置保存失败"}), 500
+
+    updated = get_ad_filter_config()
+    record_log(
+        log_type="config",
+        action="api.v1.ad_filter.update",
+        query_text=f"enabled={updated['enabled']} keywords={len(updated['keywords'])} mode={updated['title_filter_mode']}",
+        status_code=200,
+        result_count=len(updated["keywords"]),
+    )
+    return jsonify({
+        "success": True,
+        "message": "转存广告文件净化配置已更新",
+        "data": updated,
+    })
+
+
+@api_v1_bp.route("/custom-ad-injection-config", methods=["GET"])
+def api_get_custom_ad_injection_config():
+    """获取自定义引流广告植入配置（仅限 admin 权限）。"""
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    return jsonify({
+        "success": True,
+        "data": get_custom_ad_injection_config(),
+        "supported_disks": list(DEFAULT_AD_SHARE_URLS.keys()),
+    })
+
+
+@api_v1_bp.route("/custom-ad-injection-config", methods=["PUT", "POST"])
+def api_update_custom_ad_injection_config():
+    """更新自定义引流广告植入配置（仅限 admin 权限；支持单网盘局部更新与跨盘防呆校验）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    current = get_custom_ad_injection_config()
+    enabled = current["enabled"]
+    if "enabled" in data and data["enabled"] is not None:
+        if not isinstance(data["enabled"], bool):
+            return jsonify({"success": False, "message": "enabled 必须为布尔值"}), 400
+        enabled = data["enabled"]
+
+    updates: dict = {}
+    if "ad_share_urls" in data and data["ad_share_urls"] is not None:
+        if not isinstance(data["ad_share_urls"], dict):
+            return jsonify({"success": False, "message": "ad_share_urls 必须为字典对象"}), 400
+        for raw_key, raw_val in data["ad_share_urls"].items():
+            norm_key = _AD_DISK_KEY_MAP.get(str(raw_key).strip().lower(), "")
+            if not norm_key:
+                return jsonify({
+                    "success": False,
+                    "message": f"不支持的网盘标识: {raw_key}",
+                    "supported_disks": list(DEFAULT_AD_SHARE_URLS.keys()),
+                }), 400
+            updates[norm_key] = str(raw_val or "").strip()
+
+    single_cloud = str(data.get("cloud_name") or data.get("disk") or "").strip()
+    if single_cloud:
+        norm_key = _AD_DISK_KEY_MAP.get(single_cloud.lower(), "")
+        if not norm_key:
+            return jsonify({
+                "success": False,
+                "message": f"不支持的网盘标识: {single_cloud}",
+                "supported_disks": list(DEFAULT_AD_SHARE_URLS.keys()),
+            }), 400
+        if "ad_share_url" in data:
+            updates[norm_key] = str(data.get("ad_share_url") or "").strip()
+        elif "url" in data:
+            updates[norm_key] = str(data.get("url") or "").strip()
+        else:
+            return jsonify({"success": False, "message": "指定 cloud_name 时必须提供 ad_share_url（传空字符串表示清空）"}), 400
+
+    # 校验非空链接格式与跨盘归属防呆（允许附带提取码文本，只要包含 http(s):// 链接）
+    from src.utils.netdisk_utils import match_netdisk_link
+
+    for disk_key, url_val in updates.items():
+        if not url_val:
+            continue
+        if "http://" not in url_val and "https://" not in url_val:
+            return jsonify({
+                "success": False,
+                "message": f"{disk_key} 的引流广告链接格式无效，必须包含 http:// 或 https:// 分享链接",
+            }), 400
+        matched_cloud = match_netdisk_link(url_val)
+        matched_key = _AD_DISK_KEY_MAP.get(str(matched_cloud).strip().lower(), "")
+        if matched_key and matched_key != disk_key:
+            return jsonify({
+                "success": False,
+                "message": f"链接归属不匹配：传入 {disk_key} 槽位的链接识别为 {matched_cloud}({matched_key})，已拒绝写入以防跨盘串台",
+            }), 400
+
+    merged_urls = dict(current.get("ad_share_urls") or DEFAULT_AD_SHARE_URLS)
+    merged_urls.update(updates)
+
+    ok = save_custom_ad_injection_config({
+        "enabled": enabled,
+        "ad_share_url": "",
+        "ad_share_urls": merged_urls,
+    })
+    if not ok:
+        return jsonify({"success": False, "message": "自定义引流广告配置保存失败"}), 500
+
+    updated = get_custom_ad_injection_config()
+    configured_disks = [k for k, v in (updated.get("ad_share_urls") or {}).items() if v]
+    record_log(
+        log_type="config",
+        action="api.v1.custom_ad.update",
+        query_text=f"enabled={updated['enabled']} disks={','.join(configured_disks) or 'none'}",
+        status_code=200,
+        result_count=len(configured_disks),
+    )
+    return jsonify({
+        "success": True,
+        "message": "自定义引流广告植入配置已更新",
+        "data": updated,
+        "supported_disks": list(DEFAULT_AD_SHARE_URLS.keys()),
+    })
+
+
+@api_v1_bp.route("/ad-packages", methods=["GET"])
+def api_list_ad_packages():
+    """查看本地引流素材包、风控自检、引流专用小号状态及近期发布记录（仅限 admin 权限）。"""
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.ad_package_service import (
+        get_ad_source_account_summary,
+        list_ad_packages,
+        list_publications,
+    )
+
+    return jsonify({
+        "success": True,
+        "data": {
+            "packages": list_ad_packages(auto_seed=True),
+            "ad_source_accounts": get_ad_source_account_summary(),
+            "publications": list_publications(limit=20),
+        },
+    })
+
+
+@api_v1_bp.route("/ad-packages/<int:pkg_id>/files/text", methods=["POST", "PUT"])
+def api_save_ad_package_text(pkg_id: int):
+    """在指定引流包内新建或更新文本文件（.txt / .md，仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.ad_package_service import save_package_text_file
+
+    try:
+        pkg = save_package_text_file(
+            pkg_id,
+            filename=data.get("filename", ""),
+            content=data.get("content", ""),
+        )
+    except LookupError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+
+    record_log(
+        log_type="config",
+        action="api.v1.ad_package.save_text",
+        query_text=f"pkg={pkg_id} file={data.get('filename', '')}",
+        status_code=200,
+        result_count=1,
+    )
+    return jsonify({"success": True, "message": "引流包文本素材已保存", "data": pkg})
+
+
+@api_v1_bp.route("/ad-packages/<int:pkg_id>/publish", methods=["POST"])
+def api_publish_ad_package(pkg_id: int):
+    """使用引流专用小号将引流素材包发布到百度/迅雷网盘并生成永久分享链接（仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.ad_package_service import SUPPORTED_PUBLISH_CLOUDS, publish_package_to_disk
+
+    raw_clouds = data.get("clouds")
+    if isinstance(raw_clouds, str):
+        clouds = (
+            [c["disk_key"] for c in SUPPORTED_PUBLISH_CLOUDS]
+            if raw_clouds.strip().lower() == "all"
+            else [raw_clouds.strip()]
+        )
+    elif isinstance(raw_clouds, list) and raw_clouds:
+        clouds = [str(c).strip() for c in raw_clouds if str(c).strip()]
+    elif data.get("cloud_name"):
+        clouds = [str(data["cloud_name"]).strip()]
+    else:
+        clouds = [c["disk_key"] for c in SUPPORTED_PUBLISH_CLOUDS]
+
+    account_id = data.get("account_id")
+    if account_id is not None:
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 account_id"}), 400
+    auto_apply = bool(data.get("auto_apply", True))
+    enable_injection = bool(data.get("enable_injection", False))
+
+    results = []
+    for target_cloud in clouds:
+        results.append(
+            publish_package_to_disk(
+                pkg_id,
+                target_cloud,
+                account_id=account_id if (account_id is not None and len(clouds) == 1) else None,
+                auto_apply=auto_apply,
+                enable_injection=enable_injection,
+            )
+        )
+
+    ok_count = sum(1 for r in results if r.get("success"))
+    msg = (
+        f"发布完成：成功 {ok_count}/{len(results)} 个网盘"
+        if len(results) > 1
+        else (results[0].get("message") if results else "未指定发布目标网盘")
+    )
+    record_log(
+        log_type="config",
+        action="api.v1.ad_package.publish",
+        query_text=f"pkg={pkg_id} clouds={','.join(clouds)} ok={ok_count}/{len(results)}",
+        status_code=200 if ok_count > 0 else 400,
+        result_count=ok_count,
+    )
+    return jsonify({
+        "success": ok_count > 0,
+        "message": msg,
+        "data": {
+            "results": results,
+            "custom_ad_config": get_custom_ad_injection_config(),
+        },
+    }), (200 if ok_count > 0 else 400)
+
+
+# ==================== 纯网盘底层原子操作 API v1（供 CLI / Muse MCP Skills 编排） ====================
+
+@api_v1_bp.route("/netdisk/inspect-share", methods=["POST"])
+def api_netdisk_inspect_share():
+    """透视外部百度/迅雷分享链接的完整文件与子目录树（仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.netdisk_primitive_service import inspect_external_share
+
+    url = str(data.get("url") or data.get("share_url") or "").strip()
+    if not url:
+        return jsonify({"success": False, "message": "缺少必填参数: url"}), 400
+
+    account_id = data.get("account_id")
+    if account_id is not None:
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 account_id"}), 400
+
+    raw_depth = data.get("max_depth", 2)
+    try:
+        max_depth = int(raw_depth if raw_depth is not None else 2)
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "message": "无效的 max_depth，应为 1-3 整数"}), 400
+
+    res = inspect_external_share(
+        url,
+        password=str(data.get("password") or ""),
+        cloud_name=str(data.get("cloud_name") or ""),
+        account_id=account_id,
+        max_depth=max_depth,
+    )
+    return jsonify({"success": bool(res.get("success")), "message": res.get("message", ""), "data": res}), (
+        200 if res.get("success") else 400
+    )
+
+
+@api_v1_bp.route("/netdisk/files", methods=["GET"])
+def api_netdisk_list_files():
+    """浏览自有网盘（主号或小号、或按 resource_id 定位）指定目录的真实文件与子目录（仅限 admin 权限）。"""
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(required_scope="admin", require_auth=True)
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.netdisk_primitive_service import list_account_directory
+
+    account_id = request.args.get("account_id", default=None, type=int)
+    resource_id = request.args.get("resource_id", default=None, type=int)
+    cloud_name = request.args.get("cloud_name", default="", type=str)
+    dir_path = request.args.get("dir", default="", type=str) or request.args.get("path", default="", type=str)
+    limit = request.args.get("limit", default=100, type=int)
+
+    res = list_account_directory(
+        cloud_name=cloud_name,
+        account_id=account_id,
+        dir_path=dir_path,
+        resource_id=resource_id,
+        limit=limit,
+    )
+    return jsonify({"success": bool(res.get("success")), "message": res.get("message", ""), "data": res}), (
+        200 if res.get("success") else 400
+    )
+
+
+@api_v1_bp.route("/netdisk/transfer-items", methods=["POST"])
+def api_netdisk_transfer_items():
+    """纯原子精准转存：将外部分享中的全部或指定文件/子目录转存到自有网盘目标目录（仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.netdisk_primitive_service import transfer_external_share_items
+
+    url = str(data.get("url") or data.get("share_url") or "").strip()
+    if not url:
+        return jsonify({"success": False, "message": "缺少必填参数: url"}), 400
+
+    account_id = data.get("account_id")
+    if account_id is not None:
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 account_id"}), 400
+
+    raw_fids = data.get("file_ids")
+    file_ids = [str(x).strip() for x in raw_fids if str(x).strip()] if isinstance(raw_fids, list) else None
+    raw_excl = data.get("exclude_keywords")
+    exclude_keywords = [str(x).strip() for x in raw_excl if str(x).strip()] if isinstance(raw_excl, list) else None
+
+    res = transfer_external_share_items(
+        url,
+        to_dir=str(data.get("to_dir") or ""),
+        cloud_name=str(data.get("cloud_name") or ""),
+        account_id=account_id,
+        password=str(data.get("password") or ""),
+        file_ids=file_ids,
+        source_dir=str(data.get("source_dir") or ""),
+        exclude_keywords=exclude_keywords,
+    )
+    record_log(
+        log_type="transfer",
+        action="api.v1.netdisk.transfer_items",
+        query_text=f"{url} -> {res.get('to_dir', '')}",
+        status_code=200 if res.get("success") else 400,
+        error_message=None if res.get("success") else res.get("message"),
+        result_count=len(res.get("transferred_ids") or []),
+    )
+    return jsonify({"success": bool(res.get("success")), "message": res.get("message", ""), "data": res}), (
+        200 if res.get("success") else 400
+    )
+
+
+@api_v1_bp.route("/netdisk/file-op", methods=["POST"])
+def api_netdisk_file_op():
+    """纯原子网盘文件操作：mkdir / rename / move / copy（仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.netdisk_primitive_service import operate_account_file
+
+    account_id = data.get("account_id")
+    if account_id is not None:
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 account_id"}), 400
+
+    res = operate_account_file(
+        action=str(data.get("action") or ""),
+        cloud_name=str(data.get("cloud_name") or ""),
+        account_id=account_id,
+        target=data.get("target") if "target" in data else data.get("targets"),
+        dest_dir=str(data.get("dest_dir") or ""),
+        new_name=str(data.get("new_name") or ""),
+        dir_name=str(data.get("dir_name") or ""),
+        parent_dir=str(data.get("parent_dir") or ""),
+    )
+    record_log(
+        log_type="cleanup",
+        action=f"api.v1.netdisk.file_op.{res.get('action', 'unknown')}",
+        query_text=f"{res.get('cloud_name', '')} acc={res.get('account_id', '')}",
+        status_code=200 if res.get("success") else 400,
+        error_message=None if res.get("success") else res.get("message"),
+        result_count=1 if res.get("success") else 0,
+    )
+    return jsonify({"success": bool(res.get("success")), "message": res.get("message", ""), "data": res}), (
+        200 if res.get("success") else 400
+    )
+
+
+@api_v1_bp.route("/netdisk/share", methods=["POST"])
+def api_netdisk_create_share():
+    """对自有网盘指定文件或目录生成永久分享链接（可选入库、更新资源链接或设为引流源；仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.netdisk_primitive_service import create_account_share
+
+    account_id = data.get("account_id")
+    if account_id is not None:
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 account_id"}), 400
+
+    update_resource_id = data.get("update_resource_id")
+    if update_resource_id is not None:
+        try:
+            update_resource_id = int(update_resource_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 update_resource_id"}), 400
+
+    raw_fids = data.get("file_ids")
+    if isinstance(raw_fids, str):
+        file_ids = [raw_fids]
+    elif isinstance(raw_fids, list):
+        file_ids = [str(x) for x in raw_fids]
+    else:
+        file_ids = []
+
+    res = create_account_share(
+        file_ids=file_ids,
+        cloud_name=str(data.get("cloud_name") or ""),
+        account_id=account_id,
+        title=str(data.get("title") or ""),
+        update_resource_id=update_resource_id,
+        save_as_resource=bool(data.get("save_as_resource", False)),
+        remark=str(data.get("remark") or ""),
+        apply_as_ad_source=bool(data.get("apply_as_ad_source", False)),
+        enable_injection=bool(data.get("enable_injection", False)),
+    )
+    record_log(
+        log_type="transfer",
+        action="api.v1.netdisk.share",
+        query_text=f"{res.get('cloud_name', '')} {res.get('share_url', '')}",
+        status_code=200 if res.get("success") else 400,
+        error_message=None if res.get("success") else res.get("message"),
+        result_count=1 if res.get("success") else 0,
+    )
+    return jsonify({"success": bool(res.get("success")), "message": res.get("message", ""), "data": res}), (
+        200 if res.get("success") else 400
+    )
+
+
+@api_v1_bp.route("/ad-packages/manage", methods=["POST"])
+def api_manage_ad_package():
+    """本地引流素材包完整管理原语：create_package / read_text / mkdir / rename / delete_entries（仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.ad_package_service import (
+        TEXT_FILE_EXTS,
+        create_ad_package,
+        create_package_folder,
+        delete_package_entries,
+        read_package_file,
+        rename_package_entry,
+    )
+    import os
+
+    action = str(data.get("action") or "").strip().lower()
+    try:
+        if action == "create_package":
+            pkg = create_ad_package(
+                name=str(data.get("name") or ""),
+                description=str(data.get("description") or ""),
+                is_default=bool(data.get("is_default", False)),
+            )
+            return jsonify({"success": True, "message": "引流素材包已创建", "data": {"package": pkg}})
+
+        pkg_id = data.get("package_id")
+        if pkg_id is None:
+            return jsonify({"success": False, "message": "缺少必填参数: package_id"}), 400
+        pkg_id = int(pkg_id)
+
+        if action == "read_text":
+            rel_path = str(data.get("rel_path") or data.get("filename") or "").strip()
+            safe_rel, raw_bytes, _ = read_package_file(pkg_id, rel_path)
+            if os.path.splitext(safe_rel)[1].lower() not in TEXT_FILE_EXTS:
+                return jsonify({"success": False, "message": "仅支持读取 .txt / .md 文本文件内容"}), 400
+            return jsonify({
+                "success": True,
+                "message": "ok",
+                "data": {"package_id": pkg_id, "rel_path": safe_rel, "content": raw_bytes.decode("utf-8", errors="replace")},
+            })
+
+        if action == "mkdir":
+            listing = create_package_folder(
+                pkg_id,
+                rel_dir=str(data.get("rel_dir") or data.get("dir") or ""),
+                folder_name=str(data.get("folder_name") or data.get("name") or ""),
+            )
+            return jsonify({"success": True, "message": "子文件夹已创建", "data": listing})
+
+        if action == "rename":
+            listing = rename_package_entry(
+                pkg_id,
+                rel_path=str(data.get("rel_path") or ""),
+                new_name=str(data.get("new_name") or ""),
+            )
+            return jsonify({"success": True, "message": "重命名成功", "data": listing})
+
+        if action == "delete_entries":
+            raw_paths = data.get("rel_paths")
+            if isinstance(raw_paths, str):
+                paths = [raw_paths]
+            elif isinstance(raw_paths, list):
+                paths = [str(p) for p in raw_paths]
+            elif data.get("rel_path"):
+                paths = [str(data["rel_path"])]
+            else:
+                paths = []
+            if not paths:
+                return jsonify({"success": False, "message": "请提供要删除的 rel_paths"}), 400
+            res = delete_package_entries(pkg_id, paths)
+            return jsonify({"success": True, "message": f"已删除 {res['deleted_count']} 项", "data": res})
+
+        return jsonify({
+            "success": False,
+            "message": f"不支持的 action='{action}'，仅支持 create_package / read_text / mkdir / rename / delete_entries",
+        }), 400
+    except (LookupError, FileNotFoundError) as exc:
+        return jsonify({"success": False, "message": str(exc)}), 404
+    except (ValueError, TypeError) as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+
+
 @api_v1_bp.route("/docs", methods=["GET"])
 def api_docs():
     """
@@ -1014,8 +2028,26 @@ def api_docs():
             },
             {
                 "path": "/api/v1/accounts",
-                "method": "GET",
-                "summary": "查看脱敏后的网盘账号池状态与剩余容量配额 (需 admin 权限，不返回凭据)",
+                "method": "GET / POST",
+                "summary": "查看脱敏后的网盘账号池状态与剩余容量配额，或新增网盘账号（需 admin 权限，绝不返回明文凭据）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+            },
+            {
+                "path": "/api/v1/accounts/<account_id>",
+                "method": "PUT / PATCH / DELETE",
+                "summary": "局部更新网盘账号凭证/启停/优先级/角色（换凭证自动清缓存并默认同步测活），或删除账号（需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+            },
+            {
+                "path": "/api/v1/accounts/<account_id>/test",
+                "method": "POST",
+                "summary": "立即对单个网盘账号执行测活、token 续期与空间配额探测（需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+            },
+            {
+                "path": "/api/v1/accounts/keepalive",
+                "method": "POST",
+                "summary": "对所有启用中的网盘账号执行全量保活续期与空间刷新（需 admin 权限）",
                 "headers": {"Authorization": "Bearer <pr_admin_token>"},
             },
             {
@@ -1040,6 +2072,72 @@ def api_docs():
                     "share_url": "可选关联分享链接",
                     "clean_db_record": "是否同步清理匹配的本地记录与临时分享 (默认 true)",
                 },
+            },
+            {
+                "path": "/api/v1/ad-filter-config",
+                "method": "GET / PUT",
+                "summary": "查看或更新转存广告文件净化配置（开关、全量/增量增删关键词、标题匹配模式；需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "body": {
+                    "enabled": "是否开启转存广告文件净化 (true/false，可选)",
+                    "keywords": "全量替换广告过滤关键词列表 (数组或换行文本，可选)",
+                    "add_keywords": "增量新增广告关键词 (数组或换行/逗号分隔文本，可选)",
+                    "remove_keywords": "增量移除广告关键词 (数组或换行/逗号分隔文本，可选)",
+                    "title_filter_mode": "标题匹配过滤模式 (strict / loose / off，可选)",
+                },
+            },
+            {
+                "path": "/api/v1/custom-ad-injection-config",
+                "method": "GET / PUT",
+                "summary": "查看或更新自定义引流广告植入配置（总开关及各网盘独立引流分享链接；需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "body": {
+                    "enabled": "是否开启引流广告植入总开关 (true/false，可选)",
+                    "cloud_name": "快捷局部更新单个网盘标识或中文名 (如 baidu / 百度网盘 / xunlei / 迅雷网盘，可选)",
+                    "ad_share_url": "搭配 cloud_name 使用的永久分享链接，传空字符串表示清空 (可选)",
+                    "ad_share_urls": "按网盘字典局部更新，如 {'baidu': 'https://...', 'xunlei': 'https://...'} (可选)",
+                },
+            },
+            {
+                "path": "/api/v1/netdisk/inspect-share",
+                "method": "POST",
+                "summary": "透视外部百度/迅雷分享链接的完整文件与子目录树（不转存、含静态广告词命中标注；需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "body": {"url": "外部网盘分享链接 (必填)", "password": "提取码 (可选)", "max_depth": "展开深度 1-3 (默认 2)"},
+            },
+            {
+                "path": "/api/v1/netdisk/files",
+                "method": "GET",
+                "summary": "浏览自有网盘（主号/小号或按 resource_id 定位）指定目录的真实文件列表（需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "parameters": {"cloud_name": "网盘名", "account_id": "可选账号 ID", "dir": "目录路径或 ID", "resource_id": "可选资源 ID"},
+            },
+            {
+                "path": "/api/v1/netdisk/transfer-items",
+                "method": "POST",
+                "summary": "纯原子精准转存：将外部链接中全部或指定 file_ids 转存到自有网盘目标目录（需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "body": {"url": "外部分享链接", "to_dir": "目标目录路径/ID", "file_ids": "可选指定子项 ID 列表", "source_dir": "可选源子目录", "exclude_keywords": "可选排除关键词列表"},
+            },
+            {
+                "path": "/api/v1/netdisk/file-op",
+                "method": "POST",
+                "summary": "纯原子网盘文件操作：mkdir / rename / move / copy（需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "body": {"action": "mkdir/rename/move/copy", "cloud_name": "网盘名", "account_id": "可选账号 ID", "target": "源路径/ID", "dest_dir": "目标目录", "new_name": "新名称", "parent_dir": "父目录", "dir_name": "新目录名"},
+            },
+            {
+                "path": "/api/v1/netdisk/share",
+                "method": "POST",
+                "summary": "对自有网盘指定文件或目录生成永久分享链接（可选入库、更新资源链接或设为引流源；需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "body": {"file_ids": "文件 ID 或路径列表", "cloud_name": "网盘名", "account_id": "可选账号 ID", "title": "分享标题", "update_resource_id": "可选更新资源 ID", "save_as_resource": "是否入库", "apply_as_ad_source": "是否设为引流源"},
+            },
+            {
+                "path": "/api/v1/ad-packages/manage",
+                "method": "POST",
+                "summary": "本地引流素材包完整管理原语：create_package / read_text / mkdir / rename / delete_entries（需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
             },
         ],
         "cli_and_mcp": {

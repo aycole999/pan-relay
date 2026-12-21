@@ -55,6 +55,8 @@ import jinja2
 app = Flask(__name__)
 # 仅在显式开启开发模式时自动重载模板，生产环境关闭以减少磁盘 stat 开销
 app.config['TEMPLATES_AUTO_RELOAD'] = os.getenv("FLASK_TEMPLATES_AUTO_RELOAD", "").strip().lower() in {"1", "true", "yes"}
+# 支持引流素材工作台上传最大 200MB 单个文件（含 multipart 表单冗余）
+app.config['MAX_CONTENT_LENGTH'] = 220 * 1024 * 1024
 
 # 配置多主题模板加载器支持
 themes_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "themes")
@@ -151,7 +153,7 @@ def inject_login_status():
         'is_logged_in': is_logged_in,
         'enable_frontend_github': is_frontend_github_enabled(),
         'enable_frontend_footer_text': is_frontend_footer_text_enabled(),
-        'frontend_footer_text': get_frontend_github_config().get('footer_text', 'Pan-Relay 发现海量网盘资源'),
+        'frontend_footer_text': get_frontend_github_config().get('footer_text', 'AY云盘搜 · 发现海量网盘资源'),
         'enable_frontend_disclaimer': is_frontend_disclaimer_enabled(),
         'frontend_disclaimer_text': get_frontend_disclaimer_text(),
         'enable_frontend_copyright': is_frontend_copyright_enabled(),
@@ -200,7 +202,7 @@ def search_index():
         'enabled_dynamic_transfer_pans': dynamic_transfer_config.get("enabled_netdisks", []),
         'enable_pc_qr_code': is_pc_qr_code_enabled(),
         'enable_frontend_github': is_frontend_github_enabled(),
-        'frontend_footer_text': get_frontend_github_config().get('footer_text', 'Pan-Relay 发现海量网盘资源'),
+        'frontend_footer_text': get_frontend_github_config().get('footer_text', 'AY云盘搜 · 发现海量网盘资源'),
         'enable_resource_request': is_resource_request_enabled(),
         'enable_hot_searches': is_hot_searches_enabled(),
         'hot_search_words': get_hot_search_words(),

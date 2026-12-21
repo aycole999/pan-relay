@@ -8,12 +8,21 @@ from src.utils.crypto_utils import decrypt_credential, encrypt_credential, is_en
 logger = logging.getLogger(__name__)
 
 
+VALID_ACCOUNT_ROLES = ("transfer", "ad_source")
+
+
+def normalize_account_role(role: Any) -> str:
+    clean = str(role or "transfer").strip().lower()
+    return clean if clean in VALID_ACCOUNT_ROLES else "transfer"
+
+
 def _decrypt_account_row(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """对查询返回的账号字典执行透明凭据解密。"""
     if not row:
         return row
     if row.get("credential"):
         row["credential"] = decrypt_credential(row["credential"])
+    row["account_role"] = normalize_account_role(row.get("account_role"))
     return row
 
 
@@ -30,8 +39,8 @@ def create_account(data: Dict[str, Any]) -> Optional[int]:
             cloud_name, account_name, credential, extra_data, username,
             vip_status, is_active, is_valid, invalid_reason,
             total_space_bytes, used_space_bytes, left_space_bytes,
-            priority, weight, transferred_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            priority, weight, account_role, transferred_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     cloud_name = str(data.get("cloud_name", "")).strip()
     account_name = str(data.get("account_name", "")).strip() or f"{cloud_name}-账号"
@@ -49,6 +58,7 @@ def create_account(data: Dict[str, Any]) -> Optional[int]:
     left_space = max(0, total_space - used_space)
     priority = int(data.get("priority", 0))
     weight = max(1, int(data.get("weight", 10)))
+    account_role = normalize_account_role(data.get("account_role"))
     transferred_count = int(data.get("transferred_count", 0))
 
     try:
@@ -70,6 +80,7 @@ def create_account(data: Dict[str, Any]) -> Optional[int]:
                 left_space,
                 priority,
                 weight,
+                account_role,
                 transferred_count,
             ),
         )
@@ -106,6 +117,7 @@ def update_account(account_id: int, data: Dict[str, Any]) -> bool:
         "left_space_bytes",
         "priority",
         "weight",
+        "account_role",
         "transferred_count",
     ]
 
@@ -121,6 +133,8 @@ def update_account(account_id: int, data: Dict[str, Any]) -> bool:
                 val = json.dumps(val, ensure_ascii=False)
             elif field in ("is_active", "is_valid"):
                 val = 1 if val else 0
+            elif field == "account_role":
+                val = normalize_account_role(val)
             updates.append(f"{field} = ?")
             params.append(val)
 
@@ -188,7 +202,10 @@ def get_account_by_id(account_id: int) -> Optional[Dict[str, Any]]:
 
 
 def get_accounts_by_cloud(
-    cloud_name: str, only_active: bool = True, only_valid: bool = True
+    cloud_name: str,
+    only_active: bool = True,
+    only_valid: bool = True,
+    account_role: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     按平台查询可用账号列表，按 priority 升序、updated_at 升序排列。
@@ -204,6 +221,9 @@ def get_accounts_by_cloud(
         conditions.append("is_active = 1")
     if only_valid:
         conditions.append("is_valid = 1")
+    if account_role:
+        conditions.append("COALESCE(account_role, 'transfer') = ?")
+        params.append(normalize_account_role(account_role))
 
     sql = f"""
         SELECT * FROM cloud_accounts
@@ -223,9 +243,12 @@ def get_accounts_by_cloud(
         conn.close()
 
 
-def get_all_accounts(cloud_name: Optional[str] = None) -> List[Dict[str, Any]]:
+def get_all_accounts(
+    cloud_name: Optional[str] = None,
+    account_role: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """
-    查询所有账号列表（可按平台过滤），按云盘名称、优先级排序。
+    查询所有账号列表（可按平台与账号用途过滤），按云盘名称、优先级排序。
     """
     conn = get_db_connection()
     if not conn:
@@ -237,6 +260,9 @@ def get_all_accounts(cloud_name: Optional[str] = None) -> List[Dict[str, Any]]:
     if cloud_name:
         conditions.append("cloud_name = ?")
         params.append(cloud_name)
+    if account_role:
+        conditions.append("COALESCE(account_role, 'transfer') = ?")
+        params.append(normalize_account_role(account_role))
 
     where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     sql = f"""
