@@ -1,5 +1,9 @@
 import json
 import logging
+import os
+import re
+import secrets
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -1769,4 +1773,248 @@ def save_account_keepalive_config(config_data: Dict[str, Any]) -> bool:
         except Exception as e:
             logger.warning(f"触发重载网盘账号保活定时任务失败: {e}")
     return success
+
+
+# ==================== 前台社群引流二维码配置与持久化媒体 ====================
+
+COMMUNITY_QR_CONFIG_KEY = "frontend_community_qr_config"
+COMMUNITY_QR_MEDIA_PREFIX = "/media/community-qr/"
+COMMUNITY_QR_ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+MAX_COMMUNITY_QR_BYTES = 5 * 1024 * 1024  # 单张二维码上限 5MB
+_COMMUNITY_QR_FILENAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+
+DEFAULT_COMMUNITY_QR_CONFIG: Dict[str, Any] = {
+    "enabled": False,
+    "button_text": "加入资源群",
+    "title": "加入资源交流群",
+    "description": "每日上新热门资源 · 链接失效快速补链 · 优先响应求片需求",
+    "primary_qr_url": "",
+    "primary_label": "扫码进资源群",
+    "secondary_qr_url": "",
+    "secondary_label": "防失联备用 / 站长微信",
+    "contact_label": "微信号 / 群号",
+    "contact_value": "",
+    "show_floating": True,
+    "show_in_detail": True,
+    "show_in_request": True,
+}
+
+
+def get_community_qr_dir() -> str:
+    """返回社群二维码持久化目录（位于 SQLite 同级挂载数据卷 data/community_qr，容器重建不丢失）。"""
+    import src.db.connection as conn_mod
+
+    data_dir = os.path.dirname(os.path.abspath(conn_mod.SQLITE_DB_PATH))
+    qr_dir = os.path.join(data_dir, "community_qr")
+    os.makedirs(qr_dir, exist_ok=True)
+    return qr_dir
+
+
+def _sanitize_community_qr_url(raw_url: Any) -> str:
+    """校验二维码图片地址，仅允许安全相对路径或 http(s) 外链。"""
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    if len(url) > 512:
+        raise ValueError("二维码图片链接长度不能超过 512 个字符")
+    lowered = url.lower()
+    if lowered.startswith(("https://", "http://", COMMUNITY_QR_MEDIA_PREFIX, "/static/")):
+        return url
+    raise ValueError("二维码图片地址仅支持上传生成的站内路径或 http(s):// 图片外链")
+
+
+def _cleanup_orphaned_community_qr_file(old_url: str, current_urls: List[str]) -> None:
+    """当某槽位更换或清空站内上传二维码时，若旧文件不再被任何槽位引用则安全清理。"""
+    if not old_url or not old_url.startswith(COMMUNITY_QR_MEDIA_PREFIX):
+        return
+    if old_url in current_urls:
+        return
+    fname = old_url[len(COMMUNITY_QR_MEDIA_PREFIX):]
+    resolved = resolve_community_qr_file_path(fname)
+    if resolved and os.path.isfile(resolved):
+        try:
+            os.remove(resolved)
+        except OSError as exc:
+            logger.warning("清理旧社群二维码文件失败 (%s): %s", fname, exc)
+
+
+def resolve_community_qr_file_path(filename: str) -> Optional[str]:
+    """将请求文件名安全解析到 community_qr 目录内的真实图片路径，防止目录穿越。"""
+    clean = str(filename or "").strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean:
+        return None
+    if not _COMMUNITY_QR_FILENAME_RE.match(clean):
+        return None
+    ext = os.path.splitext(clean)[1].lower()
+    if ext not in COMMUNITY_QR_ALLOWED_EXTS:
+        return None
+    qr_dir = os.path.realpath(get_community_qr_dir())
+    candidate = os.path.realpath(os.path.join(qr_dir, clean))
+    if not candidate.startswith(qr_dir + os.sep):
+        return None
+    return candidate if os.path.isfile(candidate) else None
+
+
+def _is_valid_image_magic(head: bytes, ext: str) -> bool:
+    """校验图片魔数，拦截伪装成图片的脚本或非图片文件。"""
+    if not head:
+        return False
+    if ext == ".png":
+        return head.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return head.startswith(b"\xff\xd8\xff")
+    if ext == ".gif":
+        return head.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".webp":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    return False
+
+
+def get_community_qr_config() -> Dict[str, Any]:
+    """获取前台社群引流二维码配置（自动合并默认值并附带展示状态辅助字段）。"""
+    cfg = DEFAULT_COMMUNITY_QR_CONFIG.copy()
+    raw_value = get_config_value(COMMUNITY_QR_CONFIG_KEY)
+    if raw_value:
+        try:
+            parsed = json.loads(raw_value)
+            if isinstance(parsed, dict):
+                for key in DEFAULT_COMMUNITY_QR_CONFIG:
+                    if key in parsed and parsed[key] is not None:
+                        if isinstance(DEFAULT_COMMUNITY_QR_CONFIG[key], bool):
+                            cfg[key] = bool(parsed[key])
+                        else:
+                            cfg[key] = str(parsed[key]).strip()
+        except (TypeError, json.JSONDecodeError):
+            logger.warning("前台社群引流二维码配置格式无效，已回退默认值")
+
+    # 二次兜底过滤非法 URL
+    for url_key in ("primary_qr_url", "secondary_qr_url"):
+        try:
+            cfg[url_key] = _sanitize_community_qr_url(cfg.get(url_key, ""))
+        except ValueError:
+            cfg[url_key] = ""
+
+    if not cfg["button_text"]:
+        cfg["button_text"] = DEFAULT_COMMUNITY_QR_CONFIG["button_text"]
+    if not cfg["title"]:
+        cfg["title"] = DEFAULT_COMMUNITY_QR_CONFIG["title"]
+    if not cfg["primary_label"]:
+        cfg["primary_label"] = DEFAULT_COMMUNITY_QR_CONFIG["primary_label"]
+    if not cfg["secondary_label"]:
+        cfg["secondary_label"] = DEFAULT_COMMUNITY_QR_CONFIG["secondary_label"]
+    if not cfg["contact_label"]:
+        cfg["contact_label"] = DEFAULT_COMMUNITY_QR_CONFIG["contact_label"]
+
+    has_primary = bool(cfg["primary_qr_url"])
+    has_secondary = bool(cfg["secondary_qr_url"])
+    has_any = has_primary or has_secondary or bool(cfg["contact_value"])
+    cfg["has_primary_qr"] = has_primary
+    cfg["has_secondary_qr"] = has_secondary
+    cfg["is_dual_qr"] = has_primary and has_secondary
+    cfg["has_any_content"] = has_any
+    cfg["is_visible"] = bool(cfg["enabled"] and has_any)
+    return cfg
+
+
+def save_community_qr_config(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """局部更新并持久化前台社群引流二维码配置。"""
+    if not isinstance(payload, dict):
+        raise ValueError("配置参数必须为 JSON 对象")
+
+    current = get_community_qr_config()
+    old_primary = current.get("primary_qr_url", "")
+    old_secondary = current.get("secondary_qr_url", "")
+
+    str_limits = {
+        "button_text": 20,
+        "title": 48,
+        "description": 200,
+        "primary_label": 32,
+        "secondary_label": 32,
+        "contact_label": 24,
+        "contact_value": 80,
+    }
+    bool_keys = ("enabled", "show_floating", "show_in_detail", "show_in_request")
+
+    stored: Dict[str, Any] = {k: current[k] for k in DEFAULT_COMMUNITY_QR_CONFIG}
+
+    for bk in bool_keys:
+        if bk in payload and payload[bk] is not None:
+            stored[bk] = bool(payload[bk])
+
+    for sk, limit in str_limits.items():
+        if sk in payload and payload[sk] is not None:
+            val = str(payload[sk]).strip()
+            if len(val) > limit:
+                raise ValueError(f"字段 {sk} 长度不能超过 {limit} 个字符")
+            stored[sk] = val
+
+    for uk in ("primary_qr_url", "secondary_qr_url"):
+        if uk in payload and payload[uk] is not None:
+            stored[uk] = _sanitize_community_qr_url(payload[uk])
+
+    if not set_config_value(COMMUNITY_QR_CONFIG_KEY, stored):
+        raise RuntimeError("保存前台社群引流二维码配置失败")
+
+    active_urls = [stored["primary_qr_url"], stored["secondary_qr_url"]]
+    if old_primary != stored["primary_qr_url"]:
+        _cleanup_orphaned_community_qr_file(old_primary, active_urls)
+    if old_secondary != stored["secondary_qr_url"]:
+        _cleanup_orphaned_community_qr_file(old_secondary, active_urls)
+
+    return get_community_qr_config()
+
+
+def save_community_qr_upload(file_storage: Any, slot: str = "primary") -> Dict[str, Any]:
+    """流式校验并持久化上传的社群引流二维码图片至 data/community_qr/ 目录。"""
+    clean_slot = str(slot or "primary").strip().lower()
+    if clean_slot not in ("primary", "secondary"):
+        raise ValueError("slot 参数仅支持 primary 或 secondary")
+
+    raw_name = str(getattr(file_storage, "filename", "") or "").strip()
+    if not raw_name:
+        raise ValueError("请选择要上传的二维码图片")
+    ext = os.path.splitext(raw_name)[1].lower()
+    if ext not in COMMUNITY_QR_ALLOWED_EXTS:
+        raise ValueError(f"不支持的图片格式 {ext or '(无后缀)'}，仅支持 PNG / JPG / WebP / GIF")
+
+    stream = getattr(file_storage, "stream", file_storage)
+    head = stream.read(16)
+    if not _is_valid_image_magic(head, ext):
+        raise ValueError("文件内容与图片格式不匹配，请上传真实有效的 PNG / JPG / WebP / GIF 图片")
+
+    qr_dir = get_community_qr_dir()
+    filename = f"qr_{clean_slot}_{int(time.time())}_{secrets.token_hex(4)}{ext}"
+    target_path = os.path.join(qr_dir, filename)
+
+    written = 0
+    try:
+        with open(target_path, "wb") as out_fh:
+            out_fh.write(head)
+            written += len(head)
+            while True:
+                chunk = stream.read(64 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_COMMUNITY_QR_BYTES:
+                    raise ValueError("二维码图片大小不能超过 5MB")
+                out_fh.write(chunk)
+    except Exception:
+        if os.path.exists(target_path):
+            try:
+                os.remove(target_path)
+            except OSError:
+                pass
+        raise
+
+    media_url = f"{COMMUNITY_QR_MEDIA_PREFIX}{filename}"
+    updated_cfg = save_community_qr_config({f"{clean_slot}_qr_url": media_url})
+    return {
+        "slot": clean_slot,
+        "url": media_url,
+        "size_bytes": written,
+        "config": updated_cfg,
+    }
+
 

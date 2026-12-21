@@ -229,6 +229,7 @@ def frontend_config_page():
         is_resource_request_enabled,
         is_hot_searches_enabled,
         get_hot_searches_config,
+        get_community_qr_config,
     )
 
     tab = request.args.get("tab", "appearance")
@@ -276,6 +277,7 @@ def frontend_config_page():
         current_site_logo=get_site_logo(),
         current_site_name=get_site_name(),
         frontend_seo_config=get_frontend_seo_config(),
+        community_qr_config=get_community_qr_config(),
     )
 
 
@@ -508,6 +510,53 @@ def update_pc_qr_code_api():
         return jsonify({"success": False, "message": "PC转存二维码引导配置保存失败"}), 400
 
     return jsonify({"success": True, "message": f"PC转存二维码引导已{'开启' if enabled else '关闭'}"})
+
+
+@system_config_bp.route("/admin/api/community-qr-config", methods=["GET"])
+@token_required
+def get_community_qr_api():
+    from src.services.system_config_service import get_community_qr_config
+
+    return jsonify({"success": True, "config": get_community_qr_config()})
+
+
+@system_config_bp.route("/admin/api/community-qr-config", methods=["PUT"])
+@token_required
+def update_community_qr_api():
+    from src.services.system_config_service import save_community_qr_config
+
+    data = request.get_json(silent=True) or {}
+    try:
+        updated = save_community_qr_config(data)
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except Exception as exc:
+        logger.error("保存前台社群引流二维码配置失败: %s", exc, exc_info=True)
+        return jsonify({"success": False, "message": "保存配置失败"}), 500
+    return jsonify({"success": True, "message": "社群引流二维码配置已保存", "config": updated})
+
+
+@system_config_bp.route("/admin/api/community-qr/upload", methods=["POST"])
+@token_required
+def upload_community_qr_api():
+    from src.services.system_config_service import save_community_qr_upload
+
+    if "file" not in request.files:
+        return jsonify({"success": False, "message": "未检测到上传的图片文件"}), 400
+    file_obj = request.files["file"]
+    slot = str(request.form.get("slot") or "primary").strip().lower()
+    try:
+        res = save_community_qr_upload(file_obj, slot=slot)
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except Exception as exc:
+        logger.error("上传社群引流二维码图片失败: %s", exc, exc_info=True)
+        return jsonify({"success": False, "message": "上传二维码图片失败"}), 500
+    return jsonify({
+        "success": True,
+        "message": "二维码上传并保存成功",
+        **res,
+    })
 
 
 @system_config_bp.route("/admin/api/frontend-github-config", methods=["GET"])

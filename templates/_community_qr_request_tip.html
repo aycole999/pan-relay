@@ -1,0 +1,6 @@
+{% if community_qr and community_qr.is_visible and community_qr.show_in_request %}
+<div class="ay-cqr-req-tip">
+  <span>急找资源或需要失效补链？</span>
+  <button type="button" class="ay-cqr-req-tip__btn" data-open-community-qr>扫码{{ community_qr.button_text }} →</button>
+</div>
+{% endif %}

@@ -1,0 +1,19 @@
+{% if community_qr and community_qr.is_visible and community_qr.show_in_detail %}
+<div class="ay-cqr-inline-banner" role="complementary" aria-label="{{ community_qr.title }}">
+  <div class="ay-cqr-inline-banner__left">
+    <span class="ay-cqr-inline-banner__ico" aria-hidden="true">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+        <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+        <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+        <path d="M14 14h3v3h-3zM20 14v3h-1M14 20h3M20 20h1"></path>
+      </svg>
+    </span>
+    <div>
+      <div class="ay-cqr-inline-banner__title">{{ community_qr.title }}</div>
+      <div class="ay-cqr-inline-banner__desc">{{ community_qr.description or '链接失效快速补链 · 每日上新热门资源 · 优先响应求片' }}</div>
+    </div>
+  </div>
+  <button type="button" class="ay-cqr-inline-banner__btn" data-open-community-qr>{{ community_qr.button_text }}</button>
+</div>
+{% endif %}

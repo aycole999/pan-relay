@@ -1,0 +1,524 @@
+{% if community_qr and community_qr.is_visible %}
+<style>
+  .ay-cqr-fab {
+    position: fixed;
+    right: 22px;
+    bottom: 22px;
+    z-index: 9990;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 44px;
+    padding: 0 16px 0 13px;
+    border-radius: 999px;
+    border: 1px solid rgba(16, 185, 129, 0.28);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.96), rgba(240, 253, 244, 0.95));
+    color: #065f46;
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+    cursor: pointer;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(16, 185, 129, 0.14);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease, border-color 0.2s ease;
+    user-select: none;
+  }
+  .ay-cqr-fab:hover {
+    transform: translateY(-2px);
+    border-color: rgba(16, 185, 129, 0.55);
+    box-shadow: 0 14px 32px rgba(16, 185, 129, 0.24), 0 4px 12px rgba(15, 23, 42, 0.12);
+  }
+  .ay-cqr-fab:active { transform: translateY(0); }
+  .ay-cqr-fab__icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, #10b981, #059669);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .ay-cqr-fab__dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #10b981;
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+    flex-shrink: 0;
+  }
+  html[data-theme="dark"] .ay-cqr-fab {
+    background: linear-gradient(135deg, rgba(17, 24, 39, 0.94), rgba(6, 78, 59, 0.9));
+    border-color: rgba(52, 211, 153, 0.35);
+    color: #d1fae5;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  }
+
+  .ay-cqr-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 10040;
+    background: rgba(15, 23, 42, 0.58);
+    backdrop-filter: blur(5px);
+    -webkit-backdrop-filter: blur(5px);
+    opacity: 0;
+    transition: opacity 0.2s ease;
+  }
+  .ay-cqr-backdrop.is-open { opacity: 1; }
+
+  .ay-cqr-modal {
+    position: fixed;
+    left: 50%;
+    top: 50%;
+    z-index: 10050;
+    width: min(calc(100vw - 28px), 420px);
+    max-height: calc(100vh - 36px);
+    overflow-y: auto;
+    transform: translate(-50%, -48%) scale(0.96);
+    opacity: 0;
+    border-radius: 22px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: #ffffff;
+    color: #0f172a;
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    box-shadow: 0 24px 64px rgba(15, 23, 42, 0.28);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+  }
+  .ay-cqr-modal.is-dual { width: min(calc(100vw - 28px), 540px); }
+  .ay-cqr-modal.is-open {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 1;
+  }
+  html[data-theme="dark"] .ay-cqr-modal {
+    background: #111827;
+    color: #f8fafc;
+    border-color: rgba(148, 163, 184, 0.18);
+  }
+
+  .ay-cqr-modal__head {
+    position: relative;
+    padding: 22px 24px 12px;
+    text-align: center;
+  }
+  .ay-cqr-modal__close {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    border: 0;
+    background: rgba(148, 163, 184, 0.14);
+    color: #64748b;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.16s ease, color 0.16s ease;
+  }
+  .ay-cqr-modal__close:hover {
+    background: rgba(148, 163, 184, 0.26);
+    color: #0f172a;
+  }
+  html[data-theme="dark"] .ay-cqr-modal__close {
+    background: rgba(148, 163, 184, 0.16);
+    color: #cbd5e1;
+  }
+  html[data-theme="dark"] .ay-cqr-modal__close:hover { color: #fff; }
+
+  .ay-cqr-modal__badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.12);
+    color: #059669;
+    font-size: 11px;
+    font-weight: 700;
+    margin-bottom: 8px;
+  }
+  html[data-theme="dark"] .ay-cqr-modal__badge {
+    background: rgba(16, 185, 129, 0.2);
+    color: #6ee7b7;
+  }
+  .ay-cqr-modal__title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 800;
+    line-height: 1.35;
+  }
+  .ay-cqr-modal__desc {
+    margin: 6px 0 0;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: #64748b;
+  }
+  html[data-theme="dark"] .ay-cqr-modal__desc { color: #94a3b8; }
+
+  .ay-cqr-modal__body {
+    padding: 8px 24px 22px;
+  }
+  .ay-cqr-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 14px;
+    justify-items: center;
+  }
+  .ay-cqr-modal.is-dual .ay-cqr-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ay-cqr-card {
+    width: 100%;
+    max-width: 230px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 12px;
+    border-radius: 16px;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    background: #f8fafc;
+  }
+  html[data-theme="dark"] .ay-cqr-card {
+    background: rgba(30, 41, 59, 0.72);
+    border-color: rgba(148, 163, 184, 0.16);
+  }
+  .ay-cqr-frame {
+    width: 184px;
+    height: 184px;
+    padding: 8px;
+    border-radius: 12px;
+    background: #ffffff;
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);
+  }
+  .ay-cqr-frame img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    border-radius: 6px;
+  }
+  .ay-cqr-card__label {
+    margin-top: 9px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #334155;
+    text-align: center;
+  }
+  html[data-theme="dark"] .ay-cqr-card__label { color: #e2e8f0; }
+
+  .ay-cqr-hint {
+    margin: 12px 0 0;
+    text-align: center;
+    font-size: 11.5px;
+    color: #94a3b8;
+  }
+
+  .ay-cqr-contact {
+    margin-top: 14px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px dashed rgba(16, 185, 129, 0.36);
+    background: rgba(16, 185, 129, 0.06);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  html[data-theme="dark"] .ay-cqr-contact {
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(52, 211, 153, 0.35);
+  }
+  .ay-cqr-contact__info {
+    min-width: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  .ay-cqr-contact__k {
+    color: #64748b;
+    font-size: 11px;
+    display: block;
+  }
+  html[data-theme="dark"] .ay-cqr-contact__k { color: #94a3b8; }
+  .ay-cqr-contact__v {
+    font-weight: 800;
+    color: #065f46;
+    word-break: break-all;
+  }
+  html[data-theme="dark"] .ay-cqr-contact__v { color: #a7f3d0; }
+  .ay-cqr-copy-btn {
+    flex-shrink: 0;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 0;
+    background: #10b981;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.16s ease, transform 0.16s ease;
+  }
+  .ay-cqr-copy-btn:hover { background: #059669; }
+  .ay-cqr-copy-btn:active { transform: scale(0.97); }
+
+  /* 详情页内嵌轻量引导条 */
+  .ay-cqr-inline-banner {
+    margin-top: 16px;
+    padding: 14px 18px;
+    border-radius: 14px;
+    border: 1px solid rgba(16, 185, 129, 0.24);
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.07), rgba(14, 165, 233, 0.05));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  html[data-theme="dark"] .ay-cqr-inline-banner {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(30, 41, 59, 0.55));
+    border-color: rgba(52, 211, 153, 0.28);
+  }
+  .ay-cqr-inline-banner__left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+  .ay-cqr-inline-banner__ico {
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    background: linear-gradient(135deg, #10b981, #059669);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    box-shadow: 0 6px 14px rgba(16, 185, 129, 0.24);
+  }
+  .ay-cqr-inline-banner__title {
+    font-size: 13.5px;
+    font-weight: 800;
+    color: inherit;
+    line-height: 1.35;
+  }
+  .ay-cqr-inline-banner__desc {
+    margin-top: 2px;
+    font-size: 12px;
+    opacity: 0.76;
+    line-height: 1.45;
+  }
+  .ay-cqr-inline-banner__btn {
+    flex-shrink: 0;
+    height: 36px;
+    padding: 0 16px;
+    border-radius: 999px;
+    border: 0;
+    background: linear-gradient(135deg, #10b981, #059669);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 6px 16px rgba(16, 185, 129, 0.25);
+    transition: transform 0.18s ease, box-shadow 0.18s ease;
+  }
+  .ay-cqr-inline-banner__btn:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 8px 20px rgba(16, 185, 129, 0.34);
+  }
+
+  /* 求片弹窗底部轻量引导条 */
+  .ay-cqr-req-tip {
+    margin-top: 12px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(16, 185, 129, 0.24);
+    background: rgba(16, 185, 129, 0.07);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: #065f46;
+  }
+  html[data-theme="dark"] .ay-cqr-req-tip {
+    background: rgba(16, 185, 129, 0.14);
+    color: #a7f3d0;
+  }
+  .ay-cqr-req-tip__btn {
+    flex-shrink: 0;
+    border: 0;
+    background: transparent;
+    color: #059669;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    padding: 2px 4px;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  html[data-theme="dark"] .ay-cqr-req-tip__btn { color: #6ee7b7; }
+
+  @media (max-width: 520px) {
+    .ay-cqr-fab { right: 14px; bottom: 16px; height: 40px; padding: 0 13px 0 10px; font-size: 12.5px; }
+    .ay-cqr-modal.is-dual .ay-cqr-grid { grid-template-columns: 1fr; }
+    .ay-cqr-frame { width: 168px; height: 168px; }
+  }
+</style>
+
+{% if community_qr.show_floating %}
+<button type="button" class="ay-cqr-fab" id="ayCommunityQrFab" data-open-community-qr aria-label="{{ community_qr.button_text }}">
+  <span class="ay-cqr-fab__icon" aria-hidden="true">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+      <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+      <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+      <path d="M14 14h3v3h-3zM20 14v3h-1M14 20h3M20 20h1"></path>
+    </svg>
+  </span>
+  <span>{{ community_qr.button_text }}</span>
+  <span class="ay-cqr-fab__dot" aria-hidden="true"></span>
+</button>
+{% endif %}
+
+<div class="ay-cqr-backdrop" id="ayCommunityQrBackdrop" hidden></div>
+<div class="ay-cqr-modal {% if community_qr.is_dual_qr %}is-dual{% endif %}" id="ayCommunityQrModal" hidden role="dialog" aria-modal="true" aria-labelledby="ayCommunityQrModalTitle">
+  <div class="ay-cqr-modal__head">
+    <button type="button" class="ay-cqr-modal__close" id="ayCommunityQrCloseBtn" aria-label="关闭">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+        <line x1="18" y1="6" x2="6" y2="18"></line>
+        <line x1="6" y1="6" x2="18" y2="18"></line>
+      </svg>
+    </button>
+    <div class="ay-cqr-modal__badge">防失联 · 资源更新与补链</div>
+    <h3 class="ay-cqr-modal__title" id="ayCommunityQrModalTitle">{{ community_qr.title }}</h3>
+    {% if community_qr.description %}
+    <p class="ay-cqr-modal__desc">{{ community_qr.description }}</p>
+    {% endif %}
+  </div>
+  <div class="ay-cqr-modal__body">
+    {% if community_qr.has_primary_qr or community_qr.has_secondary_qr %}
+    <div class="ay-cqr-grid">
+      {% if community_qr.has_primary_qr %}
+      <div class="ay-cqr-card">
+        <div class="ay-cqr-frame">
+          <img src="{{ community_qr.primary_qr_url }}" alt="{{ community_qr.primary_label }}" loading="lazy">
+        </div>
+        <div class="ay-cqr-card__label">{{ community_qr.primary_label }}</div>
+      </div>
+      {% endif %}
+      {% if community_qr.has_secondary_qr %}
+      <div class="ay-cqr-card">
+        <div class="ay-cqr-frame">
+          <img src="{{ community_qr.secondary_qr_url }}" alt="{{ community_qr.secondary_label }}" loading="lazy">
+        </div>
+        <div class="ay-cqr-card__label">{{ community_qr.secondary_label }}</div>
+      </div>
+      {% endif %}
+    </div>
+    <p class="ay-cqr-hint">手机端长按识别或截图扫码，电脑端使用微信扫一扫</p>
+    {% endif %}
+
+    {% if community_qr.contact_value %}
+    <div class="ay-cqr-contact">
+      <div class="ay-cqr-contact__info">
+        <span class="ay-cqr-contact__k">{{ community_qr.contact_label }}</span>
+        <span class="ay-cqr-contact__v" id="ayCommunityQrContactVal">{{ community_qr.contact_value }}</span>
+      </div>
+      <button type="button" class="ay-cqr-copy-btn" id="ayCommunityQrCopyBtn" data-copy-value="{{ community_qr.contact_value }}">一键复制</button>
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+<script>
+  (function () {
+    if (window.__ayCommunityQrBound) return;
+    window.__ayCommunityQrBound = true;
+
+    const modal = document.getElementById('ayCommunityQrModal');
+    const backdrop = document.getElementById('ayCommunityQrBackdrop');
+    const closeBtn = document.getElementById('ayCommunityQrCloseBtn');
+    const copyBtn = document.getElementById('ayCommunityQrCopyBtn');
+    if (!modal || !backdrop) return;
+
+    function openModal() {
+      backdrop.hidden = false;
+      modal.hidden = false;
+      requestAnimationFrame(function () {
+        backdrop.classList.add('is-open');
+        modal.classList.add('is-open');
+      });
+    }
+
+    function closeModal() {
+      backdrop.classList.remove('is-open');
+      modal.classList.remove('is-open');
+      setTimeout(function () {
+        backdrop.hidden = true;
+        modal.hidden = true;
+      }, 200);
+    }
+
+    window.openCommunityQrModal = openModal;
+    window.closeCommunityQrModal = closeModal;
+
+    document.addEventListener('click', function (e) {
+      const trigger = e.target && e.target.closest ? e.target.closest('[data-open-community-qr]') : null;
+      if (trigger) {
+        e.preventDefault();
+        openModal();
+      }
+    });
+
+    if (closeBtn) closeBtn.addEventListener('click', closeModal);
+    backdrop.addEventListener('click', closeModal);
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !modal.hidden) closeModal();
+    });
+
+    if (copyBtn) {
+      copyBtn.addEventListener('click', function () {
+        const val = copyBtn.getAttribute('data-copy-value') || '';
+        if (!val) return;
+        const done = function () {
+          const orig = copyBtn.textContent;
+          copyBtn.textContent = '已复制';
+          setTimeout(function () { copyBtn.textContent = orig; }, 1800);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(val).then(done).catch(function () {
+            const ta = document.createElement('textarea');
+            ta.value = val;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try { document.execCommand('copy'); done(); } catch (err) {}
+            document.body.removeChild(ta);
+          });
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = val;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand('copy'); done(); } catch (err) {}
+          document.body.removeChild(ta);
+        }
+      });
+    }
+  })();
+</script>
+{% endif %}

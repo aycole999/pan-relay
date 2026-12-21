@@ -6,7 +6,7 @@ from src.configs.logging_setup import setup_logging
 setup_logging()
 logger = logging.getLogger(__name__)
 
-from flask import Flask, render_template, jsonify, request, redirect, url_for, send_from_directory
+from flask import Flask, render_template, jsonify, request, redirect, url_for, send_from_directory, send_file
 from src.routes.api_config_routes import api_config_bp
 from src.routes.search_routes import search_bp
 from src.routes.resource_routes import resources_bp
@@ -46,6 +46,8 @@ from src.services.system_config_service import (
     is_frontend_disclaimer_enabled,
     is_frontend_copyright_enabled,
     is_resource_detail_enabled,
+    get_community_qr_config,
+    resolve_community_qr_file_path,
 )
 from src.services.theme_service import theme_static_bp
 from src.services.security_service import generate_frontend_token
@@ -168,6 +170,7 @@ def inject_login_status():
         'enable_resource_request': is_resource_request_enabled(),
         'enable_hot_searches': is_hot_searches_enabled(),
         'hot_search_words': get_hot_search_words(),
+        'community_qr': get_community_qr_config(),
         'frontend_api_token': generate_frontend_token(),
     }
 
@@ -287,6 +290,17 @@ def favicon():
         'favicon.ico',
         mimetype='image/vnd.microsoft.icon'
     )
+
+
+# 前台社群引流二维码持久化媒体读取路由（从 data/community_qr 挂载卷提供，容器重建不丢失）
+@app.route('/media/community-qr/<path:filename>')
+def serve_community_qr_media(filename):
+    file_path = resolve_community_qr_file_path(filename)
+    if not file_path:
+        return jsonify({"success": False, "message": "图片不存在"}), 404
+    resp = send_file(file_path, max_age=86400)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
 
 
 

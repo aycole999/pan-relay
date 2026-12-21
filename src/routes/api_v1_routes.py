@@ -93,6 +93,7 @@ def api_status():
             "custom_ad_injection_config": "/api/v1/custom-ad-injection-config",
             "ad_packages": "/api/v1/ad-packages",
             "ad_packages_manage": "/api/v1/ad-packages/manage",
+            "community_qr_config": "/api/v1/community-qr-config",
             "docs": "/api/v1/docs",
         },
     })
@@ -1924,6 +1925,39 @@ def api_manage_ad_package():
         return jsonify({"success": False, "message": str(exc)}), 400
 
 
+@api_v1_bp.route("/community-qr-config", methods=["GET", "PUT"])
+def api_community_qr_config():
+    """查看或更新前台 Web 社群引流二维码展示配置（仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {} if request.method == "PUT" else None
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.system_config_service import get_community_qr_config, save_community_qr_config
+
+    if request.method == "GET":
+        return jsonify({"success": True, "data": get_community_qr_config()})
+
+    try:
+        updated = save_community_qr_config(data or {})
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except Exception as exc:
+        logger.error("API v1 更新前台社群引流二维码配置失败: %s", exc, exc_info=True)
+        return jsonify({"success": False, "message": "更新社群引流二维码配置失败"}), 500
+
+    record_log(
+        log_type="api",
+        action="api.v1.community_qr.update",
+        query_text=f"enabled={updated.get('enabled')} primary={bool(updated.get('primary_qr_url'))} secondary={bool(updated.get('secondary_qr_url'))}",
+        status_code=200,
+        result_count=1,
+    )
+    return jsonify({"success": True, "message": "前台社群引流二维码配置已更新", "data": updated})
+
+
 @api_v1_bp.route("/docs", methods=["GET"])
 def api_docs():
     """
@@ -2137,6 +2171,12 @@ def api_docs():
                 "path": "/api/v1/ad-packages/manage",
                 "method": "POST",
                 "summary": "本地引流素材包完整管理原语：create_package / read_text / mkdir / rename / delete_entries（需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+            },
+            {
+                "path": "/api/v1/community-qr-config",
+                "method": "GET / PUT",
+                "summary": "查看或更新前台 Web 社群引流二维码展示配置（开关、主/副二维码链接、文案、微信号与露出位置；需 admin 权限）",
                 "headers": {"Authorization": "Bearer <pr_admin_token>"},
             },
         ],

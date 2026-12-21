@@ -155,6 +155,206 @@
             </div>
         </section>
 
+        <!-- 2.5 前台社群引流二维码 -->
+        <section class="admin-panel {% if not enable_frontend %}opacity-50 pointer-events-none select-none{% endif %}"
+            id="frontendCommunityQrPanel">
+            <div class="admin-panel-header">
+                <div class="admin-panel-title-area">
+                    <h2 class="admin-panel-title">
+                        <i class="fas fa-qrcode text-emerald-600"></i> 前台社群引流二维码
+                    </h2>
+                    <p class="admin-panel-desc">支持单码或双码并排展示，自动适配 Aurora / Cinema / Classic 三套主题；上传图片持久保存在数据卷，更新容器不丢图</p>
+                </div>
+                <div class="flex items-center gap-3">
+                    <span id="communityQrSaveStatus" class="text-xs text-slate-400 font-medium whitespace-nowrap min-h-[18px]"></span>
+                    <span class="text-xs text-slate-500 font-medium">启用展示</span>
+                    <label class="plugin-switch" title="开启或关闭前台社群引流二维码">
+                        <input type="checkbox" id="enableCommunityQrToggle" onchange="saveCommunityQrConfig(false)"
+                            {% if community_qr_config.enabled %}checked{% endif %}>
+                        <span class="plugin-switch-slider"></span>
+                    </label>
+                </div>
+            </div>
+            <div class="admin-panel-body space-y-5">
+                <div class="rounded-lg border border-emerald-200/80 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-900 flex items-start gap-2.5">
+                    <i class="fas fa-lightbulb text-emerald-600 mt-0.5 flex-shrink-0"></i>
+                    <div class="leading-relaxed">
+                        <strong>运营提示：</strong>普通微信群二维码 7 天后会过期，建议优先上传<strong>企微活码 / 公众号二维码 / 站长个人微信号</strong>；
+                        只传主二维码时前台优雅居中单码展示，同时上传副二维码时自动切换为双码并排卡片。建议一并填写微信号或群号，方便手机端一键复制。
+                    </div>
+                </div>
+
+                <!-- 主 / 副二维码上传槽位 -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                    <!-- 主二维码 -->
+                    <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3">
+                        <div class="flex items-center justify-between">
+                            <span class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                                <span class="inline-block w-2 h-2 rounded-full bg-emerald-500"></span> 主二维码（必填或填兜底微信号）
+                            </span>
+                            <button type="button" onclick="clearCommunityQrSlot('primary')"
+                                class="text-[11px] text-slate-400 hover:text-rose-600 transition-colors">
+                                <i class="fas fa-trash-can mr-0.5"></i>清空
+                            </button>
+                        </div>
+                        <div class="flex items-start gap-3.5">
+                            <div id="communityPrimaryQrBox"
+                                class="w-24 h-24 flex-shrink-0 rounded-lg border border-dashed border-slate-300 bg-white flex items-center justify-center overflow-hidden">
+                                {% if community_qr_config.primary_qr_url %}
+                                <img id="communityPrimaryQrPreview" src="{{ community_qr_config.primary_qr_url }}" alt="主二维码预览"
+                                    class="w-full h-full object-contain p-1">
+                                <span id="communityPrimaryQrEmpty" class="hidden text-[11px] text-slate-400 text-center px-1">未上传</span>
+                                {% else %}
+                                <img id="communityPrimaryQrPreview" src="" alt="主二维码预览" class="hidden w-full h-full object-contain p-1">
+                                <span id="communityPrimaryQrEmpty" class="text-[11px] text-slate-400 text-center px-1">未上传<br>PNG/JPG</span>
+                                {% endif %}
+                            </div>
+                            <div class="flex-1 min-w-0 space-y-2">
+                                <input type="text" id="communityPrimaryLabelInput" maxlength="32"
+                                    value="{{ community_qr_config.primary_label }}"
+                                    placeholder="二维码标题（如：扫码进资源群）"
+                                    class="form-control text-xs bg-white border-slate-300"
+                                    oninput="scheduleCommunityQrSave()">
+                                <input type="text" id="communityPrimaryUrlInput" maxlength="512"
+                                    value="{{ community_qr_config.primary_qr_url }}"
+                                    placeholder="点击下方上传，或填写 https:// 图片外链"
+                                    class="form-control text-xs bg-white border-slate-300"
+                                    oninput="onCommunityQrUrlInput('primary')"
+                                    onblur="saveCommunityQrConfig(true)">
+                                <div class="flex items-center gap-2 pt-0.5">
+                                    <label class="btn btn-outline-primary btn-sm text-xs cursor-pointer py-1 px-2.5">
+                                        <i class="fas fa-cloud-arrow-up mr-1 text-[11px]"></i> 上传主二维码
+                                        <input type="file" id="communityPrimaryFileInput" accept="image/png,image/jpeg,image/webp,image/gif"
+                                            class="hidden" onchange="uploadCommunityQrFile('primary', this)">
+                                    </label>
+                                    <span class="text-[11px] text-slate-400">≤ 5MB</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 副二维码（可选） -->
+                    <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3">
+                        <div class="flex items-center justify-between">
+                            <span class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                                <span class="inline-block w-2 h-2 rounded-full bg-indigo-500"></span> 备用 / 副二维码（选填，上传后自动双码并排）
+                            </span>
+                            <button type="button" onclick="clearCommunityQrSlot('secondary')"
+                                class="text-[11px] text-slate-400 hover:text-rose-600 transition-colors">
+                                <i class="fas fa-trash-can mr-0.5"></i>清空
+                            </button>
+                        </div>
+                        <div class="flex items-start gap-3.5">
+                            <div id="communitySecondaryQrBox"
+                                class="w-24 h-24 flex-shrink-0 rounded-lg border border-dashed border-slate-300 bg-white flex items-center justify-center overflow-hidden">
+                                {% if community_qr_config.secondary_qr_url %}
+                                <img id="communitySecondaryQrPreview" src="{{ community_qr_config.secondary_qr_url }}" alt="副二维码预览"
+                                    class="w-full h-full object-contain p-1">
+                                <span id="communitySecondaryQrEmpty" class="hidden text-[11px] text-slate-400 text-center px-1">选填</span>
+                                {% else %}
+                                <img id="communitySecondaryQrPreview" src="" alt="副二维码预览" class="hidden w-full h-full object-contain p-1">
+                                <span id="communitySecondaryQrEmpty" class="text-[11px] text-slate-400 text-center px-1">选填<br>双码并排</span>
+                                {% endif %}
+                            </div>
+                            <div class="flex-1 min-w-0 space-y-2">
+                                <input type="text" id="communitySecondaryLabelInput" maxlength="32"
+                                    value="{{ community_qr_config.secondary_label }}"
+                                    placeholder="副码标题（如：防失联备用 / 站长微信）"
+                                    class="form-control text-xs bg-white border-slate-300"
+                                    oninput="scheduleCommunityQrSave()">
+                                <input type="text" id="communitySecondaryUrlInput" maxlength="512"
+                                    value="{{ community_qr_config.secondary_qr_url }}"
+                                    placeholder="留空则只展示主二维码单码卡片"
+                                    class="form-control text-xs bg-white border-slate-300"
+                                    oninput="onCommunityQrUrlInput('secondary')"
+                                    onblur="saveCommunityQrConfig(true)">
+                                <div class="flex items-center gap-2 pt-0.5">
+                                    <label class="btn btn-outline-primary btn-sm text-xs cursor-pointer py-1 px-2.5">
+                                        <i class="fas fa-cloud-arrow-up mr-1 text-[11px]"></i> 上传副二维码
+                                        <input type="file" id="communitySecondaryFileInput" accept="image/png,image/jpeg,image/webp,image/gif"
+                                            class="hidden" onchange="uploadCommunityQrFile('secondary', this)">
+                                    </label>
+                                    <span class="text-[11px] text-slate-400">≤ 5MB</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 文案与微信号一键复制 -->
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div class="space-y-1.5">
+                        <label for="communityQrBtnTextInput" class="block text-xs font-semibold text-slate-700">悬浮按钮文案</label>
+                        <input type="text" id="communityQrBtnTextInput" maxlength="20"
+                            value="{{ community_qr_config.button_text }}"
+                            placeholder="加入资源群"
+                            class="form-control text-xs bg-white border-slate-300"
+                            oninput="scheduleCommunityQrSave()">
+                    </div>
+                    <div class="space-y-1.5">
+                        <label for="communityQrTitleInput" class="block text-xs font-semibold text-slate-700">弹窗主标题</label>
+                        <input type="text" id="communityQrTitleInput" maxlength="48"
+                            value="{{ community_qr_config.title }}"
+                            placeholder="加入资源交流群"
+                            class="form-control text-xs bg-white border-slate-300"
+                            oninput="scheduleCommunityQrSave()">
+                    </div>
+                    <div class="space-y-1.5">
+                        <label for="communityQrContactLabelInput" class="block text-xs font-semibold text-slate-700">一键复制标签</label>
+                        <input type="text" id="communityQrContactLabelInput" maxlength="24"
+                            value="{{ community_qr_config.contact_label }}"
+                            placeholder="微信号 / 群号"
+                            class="form-control text-xs bg-white border-slate-300"
+                            oninput="scheduleCommunityQrSave()">
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div class="space-y-1.5">
+                        <label for="communityQrDescInput" class="block text-xs font-semibold text-slate-700">引导说明文案</label>
+                        <input type="text" id="communityQrDescInput" maxlength="200"
+                            value="{{ community_qr_config.description }}"
+                            placeholder="每日上新热门资源 · 链接失效快速补链 · 优先响应求片需求"
+                            class="form-control text-xs bg-white border-slate-300"
+                            oninput="scheduleCommunityQrSave()">
+                    </div>
+                    <div class="space-y-1.5">
+                        <label for="communityQrContactValueInput" class="block text-xs font-semibold text-slate-700">兜底微信号 / 群号 / 暗号（选填）</label>
+                        <input type="text" id="communityQrContactValueInput" maxlength="80"
+                            value="{{ community_qr_config.contact_value }}"
+                            placeholder="填写后前台弹窗底部展示一键复制条（留空则隐藏）"
+                            class="form-control text-xs bg-white border-slate-300"
+                            oninput="scheduleCommunityQrSave()">
+                    </div>
+                </div>
+
+                <!-- 展示位置控制 + 手动保存按钮 -->
+                <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                    <div class="flex flex-wrap items-center gap-5 text-xs text-slate-700">
+                        <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+                            <input type="checkbox" id="communityQrShowFloating" class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                                onchange="saveCommunityQrConfig(true)" {% if community_qr_config.show_floating %}checked{% endif %}>
+                            <span>全站右下角悬浮入口</span>
+                        </label>
+                        <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+                            <input type="checkbox" id="communityQrShowDetail" class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                                onchange="saveCommunityQrConfig(true)" {% if community_qr_config.show_in_detail %}checked{% endif %}>
+                            <span>资源详情页底部补链引导</span>
+                        </label>
+                        <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+                            <input type="checkbox" id="communityQrShowRequest" class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                                onchange="saveCommunityQrConfig(true)" {% if community_qr_config.show_in_request %}checked{% endif %}>
+                            <span>求片弹窗底部加群引导</span>
+                        </label>
+                    </div>
+                    <button type="button" onclick="saveCommunityQrConfig(false)"
+                        class="btn btn-primary btn-sm text-xs px-4 py-1.5">
+                        <i class="fas fa-floppy-disk mr-1"></i> 保存社群二维码配置
+                    </button>
+                </div>
+            </div>
+        </section>
+
 
 
         <!-- 3. 页面元素与品牌展示 -->
@@ -1089,6 +1289,164 @@
                 statusEl.innerHTML = '<i class="fas fa-exclamation-circle text-rose-500 mr-1"></i>保存失败';
             }
         }
+    }
+
+    // ==================== 前台社群引流二维码配置逻辑 ====================
+    let communityQrSaveTimer = null;
+
+    function _updateCommunityQrPreview(slot, url) {
+        const prefix = slot === 'secondary' ? 'communitySecondaryQr' : 'communityPrimaryQr';
+        const img = document.getElementById(prefix + 'Preview');
+        const empty = document.getElementById(prefix + 'Empty');
+        const clean = (url || '').trim();
+        if (img && empty) {
+            if (clean) {
+                img.src = clean;
+                img.classList.remove('hidden');
+                empty.classList.add('hidden');
+            } else {
+                img.src = '';
+                img.classList.add('hidden');
+                empty.classList.remove('hidden');
+            }
+        }
+    }
+
+    function onCommunityQrUrlInput(slot) {
+        const inputId = slot === 'secondary' ? 'communitySecondaryUrlInput' : 'communityPrimaryUrlInput';
+        const el = document.getElementById(inputId);
+        _updateCommunityQrPreview(slot, el ? el.value : '');
+        scheduleCommunityQrSave();
+    }
+
+    function scheduleCommunityQrSave(delay = 700) {
+        clearTimeout(communityQrSaveTimer);
+        communityQrSaveTimer = setTimeout(() => saveCommunityQrConfig(true), delay);
+    }
+
+    async function saveCommunityQrConfig(isSilent = false) {
+        clearTimeout(communityQrSaveTimer);
+        const statusEl = document.getElementById('communityQrSaveStatus');
+        if (statusEl) {
+            statusEl.innerHTML = '<i class="fas fa-spinner fa-spin text-blue-500 mr-1"></i>保存中...';
+        }
+        const payload = {
+            enabled: Boolean(document.getElementById('enableCommunityQrToggle')?.checked),
+            button_text: (document.getElementById('communityQrBtnTextInput')?.value || '').trim(),
+            title: (document.getElementById('communityQrTitleInput')?.value || '').trim(),
+            description: (document.getElementById('communityQrDescInput')?.value || '').trim(),
+            primary_qr_url: (document.getElementById('communityPrimaryUrlInput')?.value || '').trim(),
+            primary_label: (document.getElementById('communityPrimaryLabelInput')?.value || '').trim(),
+            secondary_qr_url: (document.getElementById('communitySecondaryUrlInput')?.value || '').trim(),
+            secondary_label: (document.getElementById('communitySecondaryLabelInput')?.value || '').trim(),
+            contact_label: (document.getElementById('communityQrContactLabelInput')?.value || '').trim(),
+            contact_value: (document.getElementById('communityQrContactValueInput')?.value || '').trim(),
+            show_floating: Boolean(document.getElementById('communityQrShowFloating')?.checked),
+            show_in_detail: Boolean(document.getElementById('communityQrShowDetail')?.checked),
+            show_in_request: Boolean(document.getElementById('communityQrShowRequest')?.checked),
+        };
+        try {
+            const resp = await fetch('/admin/api/community-qr-config', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const data = await resp.json();
+            if (resp.ok && data.success) {
+                if (data.config) {
+                    _updateCommunityQrPreview('primary', data.config.primary_qr_url);
+                    _updateCommunityQrPreview('secondary', data.config.secondary_qr_url);
+                }
+                if (statusEl) {
+                    statusEl.innerHTML = '<i class="fas fa-check text-emerald-500 mr-1"></i>已保存';
+                    setTimeout(() => {
+                        if (statusEl && statusEl.innerHTML.includes('已保存')) statusEl.innerHTML = '';
+                    }, 2500);
+                }
+                if (!isSilent && typeof showToast === 'function') {
+                    showToast(data.message || '社群引流二维码配置已保存', 'success');
+                }
+            } else {
+                if (statusEl) {
+                    statusEl.innerHTML = '<i class="fas fa-exclamation-circle text-rose-500 mr-1"></i>保存失败';
+                }
+                const msg = data.message || '保存失败';
+                if (typeof showToast === 'function') showToast(msg, 'danger');
+                else alert(msg);
+            }
+        } catch (e) {
+            if (statusEl) {
+                statusEl.innerHTML = '<i class="fas fa-exclamation-circle text-rose-500 mr-1"></i>网络异常';
+            }
+            if (!isSilent) {
+                if (typeof showToast === 'function') showToast('网络异常，请重试', 'danger');
+                else alert('网络异常，请重试');
+            }
+        }
+    }
+
+    async function uploadCommunityQrFile(slot, inputEl) {
+        if (!inputEl || !inputEl.files || !inputEl.files[0]) return;
+        const file = inputEl.files[0];
+        if (file.size > 5 * 1024 * 1024) {
+            const msg = '二维码图片不能超过 5MB';
+            if (typeof showToast === 'function') showToast(msg, 'danger');
+            else alert(msg);
+            inputEl.value = '';
+            return;
+        }
+        const statusEl = document.getElementById('communityQrSaveStatus');
+        if (statusEl) {
+            statusEl.innerHTML = '<i class="fas fa-spinner fa-spin text-blue-500 mr-1"></i>上传中...';
+        }
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('slot', slot);
+        try {
+            const resp = await fetch('/admin/api/community-qr/upload', {
+                method: 'POST',
+                body: formData,
+            });
+            const data = await resp.json();
+            if (resp.ok && data.success) {
+                const urlInputId = slot === 'secondary' ? 'communitySecondaryUrlInput' : 'communityPrimaryUrlInput';
+                const urlInput = document.getElementById(urlInputId);
+                if (urlInput) urlInput.value = data.url || '';
+                _updateCommunityQrPreview(slot, data.url || '');
+                if (statusEl) {
+                    statusEl.innerHTML = '<i class="fas fa-check text-emerald-500 mr-1"></i>已上传';
+                    setTimeout(() => {
+                        if (statusEl && statusEl.innerHTML.includes('已上传')) statusEl.innerHTML = '';
+                    }, 2500);
+                }
+                if (typeof showToast === 'function') {
+                    showToast('二维码上传成功并已持久化保存', 'success');
+                }
+            } else {
+                if (statusEl) {
+                    statusEl.innerHTML = '<i class="fas fa-exclamation-circle text-rose-500 mr-1"></i>上传失败';
+                }
+                const msg = data.message || '上传失败';
+                if (typeof showToast === 'function') showToast(msg, 'danger');
+                else alert(msg);
+            }
+        } catch (e) {
+            if (statusEl) {
+                statusEl.innerHTML = '<i class="fas fa-exclamation-circle text-rose-500 mr-1"></i>网络异常';
+            }
+            if (typeof showToast === 'function') showToast('上传异常，请重试', 'danger');
+            else alert('上传异常，请重试');
+        } finally {
+            inputEl.value = '';
+        }
+    }
+
+    function clearCommunityQrSlot(slot) {
+        const urlInputId = slot === 'secondary' ? 'communitySecondaryUrlInput' : 'communityPrimaryUrlInput';
+        const urlInput = document.getElementById(urlInputId);
+        if (urlInput) urlInput.value = '';
+        _updateCommunityQrPreview(slot, '');
+        saveCommunityQrConfig(false);
     }
 </script>
 {% endblock %}
