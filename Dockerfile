@@ -10,10 +10,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # 是否一并安装远程 MCP Server 依赖（默认 1，纯 Web 可设为 0）
 ARG INSTALL_MCP=1
 
-# 安装系统基础工具（时区与健康检查所需 curl）
+# 安装系统基础工具（时区、健康检查所需 curl 与服务端加密改包所需 7zip）
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     curl \
+    7zip \
     && rm -rf /var/lib/apt/lists/*
 
 # 安装核心与可选 MCP 依赖

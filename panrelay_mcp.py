@@ -81,6 +81,7 @@ def build_mcp_server(
             "通过 AY云盘搜（Pan-Relay）REST API 提供完整网盘能力：搜索资源、测活、常规转存与转化统计，"
             "以及在具备 admin 权限时提供纯底层网盘原子操作（透视外部源分享 pan_inspect_share、浏览自有目录 pan_list_netdisk_dir、"
             "按指定子项精准转存 pan_transfer_share_items、建目录/重命名/移动/复制 pan_netdisk_file_op、"
+            "获取单文件下载直链 pan_get_download_link、服务端原地加密改包回传 pan_repack_netdisk_file、"
             "创建永久分享 pan_create_netdisk_share、物理删除 pan_delete_netdisk_file / pan_delete_resource）、"
             "账号池维护（pan_list_accounts / pan_manage_account）、"
             "广告过滤与引流配置及本地引流素材包管理，供上层 Agent/Skill 自由编排任意整理与分发流程。"
@@ -704,7 +705,7 @@ def build_mcp_server(
         limit: int = 100,
         ctx: Context = None,  # type: ignore[assignment]
     ) -> Dict[str, Any]:
-        """实时列出自有网盘账号（主转存号或引流小号）指定目录下的文件与子目录，支持传 resource_id 快捷定位资源目录（需要 admin 权限）。
+        """实时列出自有网盘账号（主转存号或引流小号）指定目录下的文件与子目录（迅雷含 with_audit 审核标记，百度含 black_tag 标记，支持传 resource_id 快捷定位；需要 admin 权限）。
 
         Args:
             cloud_name: 网盘名或简称（如 百度网盘、迅雷网盘）。
@@ -820,9 +821,18 @@ def build_mcp_server(
         remark: str = "",
         apply_as_ad_source: bool = False,
         enable_injection: bool = False,
+        abort_if_flagged: bool = False,
         ctx: Context = None,  # type: ignore[assignment]
     ) -> Dict[str, Any]:
         """对自有网盘中指定的一个或多个文件/文件夹生成永久有效分享链接（需要 admin 权限）。
+
+        失败时会在 data 中透传上游原始 upstream_code / upstream_message / upstream_details、标准化拦截类型
+        block_type（title_keyword / file_flagged / file_incomplete / title_keyword_or_flagged / rate_limited 等）
+        以及递归扫描出的 flagged_files（含 file_id / name / path / status / reason）；建链成功时若目录内存在
+        被静默隐藏或标记不可分享的文件也会通过盘内-分享页双向比对检出并返回 flagged_files 与 warning 预警。
+        注意：百度与迅雷的目录分享均支持实时动态同步——默认 abort_if_flagged=False 保留链接后，可直接对
+        flagged_files 原地调用 pan_repack_netdisk_file 加密打包替换原文件，原分享链接将自动同步更新；
+        若希望检出违规文件时立即撤销残缺链接不写入数据库，可传 abort_if_flagged=True。
 
         Args:
             file_ids: 百度传 fs_id 或完整网盘路径（如 ["/Pan-Relay分享/某目录"]）；迅雷传文件/目录 ID 列表。
@@ -834,6 +844,7 @@ def build_mcp_server(
             remark: 配合 save_as_resource 使用的备注。
             apply_as_ad_source: 是否顺带将新分享链接回填为该网盘的自定义引流源链接（适合引流小号，默认 False）。
             enable_injection: 配合 apply_as_ad_source 是否顺带开启引流总开关（默认 False）。
+            abort_if_flagged: 当目录分享检出 flagged_files 时是否自动撤回残缺分享链接（默认 False）。
         """
         return _run_tool(
             lambda: _client_for(ctx).create_netdisk_share(
@@ -846,6 +857,95 @@ def build_mcp_server(
                 remark=remark.strip(),
                 apply_as_ad_source=bool(apply_as_ad_source),
                 enable_injection=bool(enable_injection),
+                abort_if_flagged=bool(abort_if_flagged),
+            )
+        )
+
+    @mcp.tool(
+        name="pan_get_download_link",
+        title="获取自有网盘单文件下载直链与推荐请求头",
+        annotations=READ_ONLY_ANNOTATIONS,
+    )
+    def pan_get_download_link(
+        target: str,
+        cloud_name: str = "",
+        account_id: Optional[int] = None,
+        prefer_http: bool = True,
+        ctx: Context = None,  # type: ignore[assignment]
+    ) -> Dict[str, Any]:
+        """复用自有百度/迅雷账号凭证获取单个文件的下载直链与配套请求头（绝不回显账号 Cookie/Token；需要 admin 权限）。
+
+        Args:
+            target: 百度传完整网盘路径（如 /01-BL漫剧主库/.../368.mov）或数字 fs_id；迅雷传文件 file_id。
+            cloud_name: 网盘名或简称（如 百度网盘、迅雷网盘）。
+            account_id: 可选指定账号 ID（主号或小号均可）。
+            prefer_http: 迅雷直链默认返回 http 协议（避免边缘节点 TLS 断连），需要 https 时传 False。
+        """
+        return _run_tool(
+            lambda: _client_for(ctx).get_netdisk_download_link(
+                target=target.strip(),
+                cloud_name=cloud_name.strip(),
+                account_id=int(account_id) if account_id is not None else None,
+                prefer_http=bool(prefer_http),
+            )
+        )
+
+    @mcp.tool(
+        name="pan_repack_netdisk_file",
+        title="服务端原地加密打包云盘单文件并回传（规避分享屏蔽）",
+        annotations=WRITE_SAFE_ANNOTATIONS,
+    )
+    def pan_repack_netdisk_file(
+        target: str,
+        cloud_name: str = "",
+        account_id: Optional[int] = None,
+        archive_format: str = "dzip",
+        password: str = "888",
+        output_name: str = "",
+        inner_name: str = "",
+        dest_dir: str = "",
+        delete_source: bool = True,
+        quarantine_on_delete_risk: bool = True,
+        quarantine_dir: str = "/__AY_待清理隔离区",
+        dzip_container: str = "7z",
+        max_size_mb: Optional[int] = None,
+        ctx: Context = None,  # type: ignore[assignment]
+    ) -> Dict[str, Any]:
+        """服务端一站式规避改包工具（需要 admin 权限）：当 pan_create_netdisk_share 检出 flagged_files（如 368.mov 被网盘内容屏蔽）时，
+        由 pan-relay 服务器直接复用现有账号凭证拉回该文件 -> 使用仅存储不压缩(Store/-mx=0)+AES256(含加密文件名头)秒级打包成
+        统一 .dzip（默认，亦支持 .7z / .zip）-> 流式传回原云盘目录 -> 上传确认后再删除原违规文件（百度删除若遇 errno=132 风控会自动通过 move
+        移入隔离目录，原目录分享链接实时同步移除原文件并显示新加密包）-> 立即清理服务器临时文件。
+
+        Args:
+            target: 源文件完整路径或 fs_id（百度）或 file_id（迅雷），可直接取自 flagged_files。
+            cloud_name: 网盘名或简称（如 百度网盘、迅雷网盘）。
+            account_id: 可选指定账号 ID。
+            archive_format: 输出打包格式："dzip"（默认推荐，底层 AES256+文件名头加密的 7z 容器并统一命名 .dzip）、"7z"、"zip"。
+            password: 解压密码（默认 "888"；传空字符串 "" 表示不加密仅打包）。
+            output_name: 可选自定义输出文件名（如 "368.dzip"、"368（密码888）.dzip"；留空自动按原文件名+.dzip 生成）。
+            inner_name: 可选归档内部文件名（留空保留原文件名）。
+            dest_dir: 可选回传目标目录（留空默认传回源文件所在原目录，已分享目录会自动同步生效）。
+            delete_source: 新包上传确认成功后是否清理原云盘文件（默认 True）。
+            quarantine_on_delete_risk: 百度删除原文件若触发 errno=132 安全风控，是否自动改用 move 移入隔离目录（默认 True）。
+            quarantine_dir: 软删隔离目录根路径（默认 "/__AY_待清理隔离区"，内部按 YYYY-MM 分目录）。
+            dzip_container: 当 archive_format="dzip" 时底层使用的归档格式，"7z"（默认）或 "zip"。
+            max_size_mb: 可选单文件体积上限（MB，默认 500，最大 1024）。
+        """
+        return _run_tool(
+            lambda: _client_for(ctx).repack_netdisk_file(
+                target=target.strip(),
+                cloud_name=cloud_name.strip(),
+                account_id=int(account_id) if account_id is not None else None,
+                archive_format=archive_format.strip(),
+                password=password if password is not None else "",
+                output_name=output_name.strip(),
+                inner_name=inner_name.strip(),
+                dest_dir=dest_dir.strip(),
+                delete_source=bool(delete_source),
+                quarantine_on_delete_risk=bool(quarantine_on_delete_risk),
+                quarantine_dir=quarantine_dir.strip() or "/__AY_待清理隔离区",
+                dzip_container=dzip_container.strip() or "7z",
+                max_size_mb=int(max_size_mb) if max_size_mb is not None else None,
             )
         )
 

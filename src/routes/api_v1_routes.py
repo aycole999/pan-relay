@@ -52,6 +52,22 @@ logger = logging.getLogger(__name__)
 api_v1_bp = Blueprint("api_v1", __name__, url_prefix="/api/v1")
 
 
+def _parse_bool_flag(val, default: bool = False) -> bool:
+    """严格解析 JSON/表单布尔标志，避免字符串 'false'/'0' 被 Python bool() 误判为 True。"""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    text = str(val).strip().lower()
+    if text in ("1", "true", "yes", "on", "y"):
+        return True
+    if text in ("0", "false", "no", "off", "n", ""):
+        return False
+    return default
+
+
 @api_v1_bp.route("/status", methods=["GET"])
 def api_status():
     """
@@ -83,6 +99,8 @@ def api_status():
             "netdisk_transfer_items": "/api/v1/netdisk/transfer-items",
             "netdisk_file_op": "/api/v1/netdisk/file-op",
             "netdisk_share": "/api/v1/netdisk/share",
+            "netdisk_download_link": "/api/v1/netdisk/download-link",
+            "netdisk_repack": "/api/v1/netdisk/repack",
             "metrics": "/api/v1/metrics",
             "metrics_sync": "/api/v1/metrics/sync",
             "accounts": "/api/v1/accounts",
@@ -1820,15 +1838,60 @@ def api_netdisk_create_share():
         account_id=account_id,
         title=str(data.get("title") or ""),
         update_resource_id=update_resource_id,
-        save_as_resource=bool(data.get("save_as_resource", False)),
+        save_as_resource=_parse_bool_flag(data.get("save_as_resource"), False),
         remark=str(data.get("remark") or ""),
-        apply_as_ad_source=bool(data.get("apply_as_ad_source", False)),
-        enable_injection=bool(data.get("enable_injection", False)),
+        apply_as_ad_source=_parse_bool_flag(data.get("apply_as_ad_source"), False),
+        enable_injection=_parse_bool_flag(data.get("enable_injection"), False),
+        abort_if_flagged=_parse_bool_flag(data.get("abort_if_flagged"), False),
     )
+    err_detail = None
+    if not res.get("success"):
+        btype = res.get("block_type") or ""
+        ucode = res.get("upstream_code")
+        err_detail = f"[{btype} code={ucode}] {res.get('message', '')}" if btype else res.get("message")
     record_log(
         log_type="transfer",
         action="api.v1.netdisk.share",
-        query_text=f"{res.get('cloud_name', '')} {res.get('share_url', '')}",
+        query_text=f"{res.get('cloud_name', '')} {res.get('share_url', '') or res.get('title', '')}",
+        status_code=200 if res.get("success") else 400,
+        error_message=err_detail,
+        result_count=1 if res.get("success") else 0,
+    )
+    return jsonify({"success": bool(res.get("success")), "message": res.get("message", ""), "data": res}), (
+        200 if res.get("success") else 400
+    )
+
+
+@api_v1_bp.route("/netdisk/download-link", methods=["POST"])
+def api_netdisk_download_link():
+    """复用自有网盘账号凭证签发单个文件的可下载直链与推荐请求头（绝不回显账号 Cookie/Token；仅限 admin 权限）。"""
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.netdisk_primitive_service import get_account_download_link
+
+    account_id = data.get("account_id")
+    if account_id is not None:
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 account_id"}), 400
+
+    target = str(data.get("target") or data.get("file_id") or data.get("path") or "").strip()
+    res = get_account_download_link(
+        target=target,
+        cloud_name=str(data.get("cloud_name") or ""),
+        account_id=account_id,
+        prefer_http=_parse_bool_flag(data.get("prefer_http"), True),
+    )
+    record_log(
+        log_type="api",
+        action="api.v1.netdisk.download_link",
+        query_text=f"{res.get('cloud_name', '')} {res.get('name') or target}",
         status_code=200 if res.get("success") else 400,
         error_message=None if res.get("success") else res.get("message"),
         result_count=1 if res.get("success") else 0,
@@ -1836,6 +1899,72 @@ def api_netdisk_create_share():
     return jsonify({"success": bool(res.get("success")), "message": res.get("message", ""), "data": res}), (
         200 if res.get("success") else 400
     )
+
+
+@api_v1_bp.route("/netdisk/repack", methods=["POST"])
+def api_netdisk_repack():
+    """服务端一站式加密改包原语：拉回云盘单文件 -> 秒级 Store+AES256 打包(.7z/.zip/.dzip) -> 回传原目录 -> 可选删除/软删隔离原文件（仅限 admin 权限）。"""
+    start_time = time.time()
+    data = request.get_json(silent=True) or {}
+    auth_ok, auth_err, auth_status = verify_api_key_if_configured(
+        data=data, required_scope="admin", require_auth=True
+    )
+    if not auth_ok:
+        return jsonify({"success": False, "message": auth_err}), auth_status
+
+    from src.services.netdisk_primitive_service import DEFAULT_QUARANTINE_DIR, repack_account_file
+
+    account_id = data.get("account_id")
+    if account_id is not None:
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 account_id"}), 400
+
+    max_size_mb = data.get("max_size_mb")
+    if max_size_mb is not None:
+        try:
+            max_size_mb = int(max_size_mb)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "无效的 max_size_mb"}), 400
+        if max_size_mb <= 0 or max_size_mb > 1024:
+            return jsonify({"success": False, "message": "max_size_mb 必须为 1 ~ 1024 之间的整数"}), 400
+
+    target = str(data.get("target") or data.get("file_id") or data.get("path") or "").strip()
+    archive_format = str(data.get("archive_format") or data.get("format") or "dzip").strip()
+    password = data.get("password")
+    if password is None:
+        password = "888"
+
+    res = repack_account_file(
+        target=target,
+        cloud_name=str(data.get("cloud_name") or ""),
+        account_id=account_id,
+        archive_format=archive_format,
+        password=str(password),
+        output_name=str(data.get("output_name") or ""),
+        inner_name=str(data.get("inner_name") or ""),
+        dest_dir=str(data.get("dest_dir") or ""),
+        delete_source=_parse_bool_flag(data.get("delete_source"), True),
+        quarantine_on_delete_risk=_parse_bool_flag(data.get("quarantine_on_delete_risk"), True),
+        quarantine_dir=str(data.get("quarantine_dir") or DEFAULT_QUARANTINE_DIR),
+        dzip_container=str(data.get("dzip_container") or "7z"),
+        max_size_mb=max_size_mb,
+    )
+    duration_ms = int((time.time() - start_time) * 1000)
+    out_name = ((res.get("output") or {}) if isinstance(res.get("output"), dict) else {}).get("name") or ""
+    src_name = ((res.get("source") or {}) if isinstance(res.get("source"), dict) else {}).get("name") or target
+    http_status = 200 if res.get("success") else (429 if res.get("busy") else 400)
+    record_log(
+        log_type="transfer",
+        action="api.v1.netdisk.repack",
+        query_text=f"{res.get('cloud_name', '')} {src_name} -> {out_name or archive_format}",
+        status_code=http_status,
+        error_message=None if res.get("success") else res.get("message"),
+        duration_ms=duration_ms,
+        result_count=1 if res.get("success") else 0,
+    )
+    return jsonify({"success": bool(res.get("success")), "message": res.get("message", ""), "data": res}), http_status
 
 
 @api_v1_bp.route("/ad-packages/manage", methods=["POST"])
@@ -2163,9 +2292,23 @@ def api_docs():
             {
                 "path": "/api/v1/netdisk/share",
                 "method": "POST",
-                "summary": "对自有网盘指定文件或目录生成永久分享链接（可选入库、更新资源链接或设为引流源；需 admin 权限）",
+                "summary": "对自有网盘指定文件或目录生成永久分享链接（失败时透传 upstream_code/upstream_message、block_type 拦截分类与递归扫出的 flagged_files；成功时双向比对预警隐性屏蔽文件，支持 abort_if_flagged=true 自动撤回残缺分享；需 admin 权限）",
                 "headers": {"Authorization": "Bearer <pr_admin_token>"},
-                "body": {"file_ids": "文件 ID 或路径列表", "cloud_name": "网盘名", "account_id": "可选账号 ID", "title": "分享标题", "update_resource_id": "可选更新资源 ID", "save_as_resource": "是否入库", "apply_as_ad_source": "是否设为引流源"},
+                "body": {"file_ids": "文件 ID 或路径列表", "cloud_name": "网盘名", "account_id": "可选账号 ID", "title": "分享标题", "update_resource_id": "可选更新资源 ID", "save_as_resource": "是否入库", "apply_as_ad_source": "是否设为引流源", "abort_if_flagged": "检出被屏蔽文件时是否自动撤回残缺分享 (默认 false)"},
+            },
+            {
+                "path": "/api/v1/netdisk/download-link",
+                "method": "POST",
+                "summary": "复用自有百度/迅雷账号凭证获取单个文件的下载直链与配套请求头（绝不回显账号 Cookie/Token；需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "body": {"target": "百度传完整路径或 fs_id，迅雷传 file_id", "cloud_name": "网盘名", "account_id": "可选账号 ID", "prefer_http": "迅雷直链优先返回 http 避免节点 TLS 断连 (默认 true)"},
+            },
+            {
+                "path": "/api/v1/netdisk/repack",
+                "method": "POST",
+                "summary": "服务端一站式规避改包：复用账号凭证拉回单文件 -> 秒级 Store(-mx=0)+AES256 加密打包为 .dzip（默认）/.7z/.zip -> 流式回传原目录 -> 可选删除原文件（百度删除遇 132 风控自动 move 移入隔离目录；需 admin 权限）",
+                "headers": {"Authorization": "Bearer <pr_admin_token>"},
+                "body": {"target": "源文件完整路径(百度)或 file_id(迅雷)", "cloud_name": "网盘名", "archive_format": "dzip / 7z / zip (默认 dzip)", "password": "加密密码 (默认 888，传空串则不加密)", "output_name": "可选自定义输出文件名", "delete_source": "上传成功后是否删除原违规文件 (默认 true)", "quarantine_on_delete_risk": "百度遇 132 删除风控时自动 move 移入隔离目录 (默认 true)"},
             },
             {
                 "path": "/api/v1/ad-packages/manage",

@@ -32,6 +32,8 @@ _USER_AGENT = (
     "protocolVersion/301 platformVersion/10 sdkVersion/512000 Oauth2Client/0.9 "
     "(Linux 4_14_186-perf-gddfs8vbb238b) (JAVA 0)"
 )
+# 迅雷 CDN (vod*-vip-lixian.xunlei.com) 下载专用 User-Agent（与设备型号 M2004J7AC 匹配，避免 403）
+_DOWNLOAD_USER_AGENT = "AndroidDownloadManager/11 (Linux; U; Android 11; M2004J7AC)"
 
 # 10 轮固定的 MD5 盐值算法
 _ALGORITHMS = [
@@ -165,6 +167,8 @@ class XunleiPanClient(BasePanClient):
         self.refresh_token = (credential.get("refresh_token") or "").strip()
         self.last_auth_error = ""
         self.last_error = ""
+        self._last_http_status: Optional[int] = None
+        self.last_share_detail: Dict[str, Any] = {}
         self._sync_refresh_token_from_rotation_cache()
         self.user_id = str(credential.get("user_id") or "").strip()
         self.client_id = credential.get("client_id") or _CLIENT_ID
@@ -853,12 +857,453 @@ class XunleiPanClient(BasePanClient):
             logger.error("迅雷网盘上传文件异常 (%s): %s", clean_name, exc)
             return None
 
+    @staticmethod
+    def _extract_file_flag(raw: Dict[str, Any]) -> Tuple[bool, str, str]:
+        """解析迅雷文件对象上的审核/状态标记，返回 (is_flagged, status, reason)。"""
+        audit = raw.get("audit")
+        if isinstance(audit, dict):
+            st = str(audit.get("status") or "").strip()
+            msg = str(audit.get("message") or audit.get("title") or "").strip()
+            if st and st.upper() not in ("STATUS_OK", "OK", "NORMAL"):
+                return True, st, msg or f"审核状态异常 ({st})"
+            if not st and msg and any(k in msg for k in ("违规", "不可分享", "禁止", "屏蔽", "敏感", "侵权", "受限")):
+                return True, "AUDIT_FLAGGED", msg
+
+        phase = str(raw.get("phase") or "").strip()
+        if phase and phase.upper() != "PHASE_TYPE_COMPLETE":
+            return True, phase, f"文件未完成 ({phase})"
+
+        params = raw.get("params")
+        if isinstance(params, dict):
+            ban_type = params.get("ban_type") or params.get("forbidden")
+            if ban_type:
+                return True, f"BAN:{ban_type}", "文件被标记不可分享"
+
+        return False, "STATUS_OK", ""
+
+    @staticmethod
+    def _classify_share_error(
+        *,
+        http_status: Optional[int],
+        upstream_code: Any,
+        upstream_error: str,
+        upstream_message: str,
+        upstream_details: Any = None,
+        flagged_files: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[str, str]:
+        """根据迅雷上游错误码/文案与目录审核扫描结果，归类标准化 block_type 与中文标签。"""
+        flagged = flagged_files or []
+        combined = " ".join([
+            str(upstream_code or ""),
+            str(upstream_error or ""),
+            str(upstream_message or ""),
+            json.dumps(upstream_details, ensure_ascii=False) if upstream_details else "",
+        ]).lower()
+
+        if "未完成" in combined or "incomplete" in combined or any(
+            str(f.get("status") or "").upper().startswith("PHASE_TYPE_") for f in flagged
+        ):
+            return "file_incomplete", "文件未上传/转码完成"
+
+        if http_status == 401 or any(k in combined for k in ("unauthenticated", "invalid_token", "token已过期", "登录失效", "unauthorized")):
+            return "auth_expired", "账号登录态或凭证失效"
+
+        if http_status == 404 or any(k in combined for k in ("not_found", "不存在", "已删除")):
+            return "not_found", "目标文件或目录不存在"
+
+        if http_status == 429 or any(k in combined for k in ("too_many", "rate", "频繁", "次数超限", "上限", "captcha")):
+            return "rate_limited", "分享操作频繁或触发风控限流"
+
+        if any(k in combined for k in ("标题", "名称", "文件名", "敏感词", "关键词", "title", "name_invalid", "sensitive_word")):
+            return "title_keyword", "标题/文件名关键词拦截"
+
+        if flagged:
+            return "file_flagged", "文件被网盘标记不可分享"
+
+        if any(k in combined for k in ("文件不可分享", "违规文件", "违规内容", "版权", "侵权", "audit", "banned", "forbid_file")):
+            return "file_flagged", "文件被网盘标记不可分享"
+
+        if upstream_error == "share_illegal_files" or str(upstream_code) == "14":
+            return "title_keyword_or_flagged", "目录/文件名命中敏感词或隐性违规拦截（迅雷 share_illegal_files / code=14，未检出显式审核异常文件）"
+
+        if any(k in combined for k in ("暂无法分享", "无法分享", "禁止分享", "share_forbid", "forbidden", "违规", "敏感")):
+            return "title_keyword_or_flagged", "疑似目录/文件名关键词或隐性内容拦截（未在目录内检出显式审核标记文件）"
+
+        return "unknown", "未知分享失败原因"
+
+    @staticmethod
+    def _parse_share_error_files(raw_resp: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """解析迅雷 POST /drive/v1/share 原生返回的 share_error_files 不可分享文件列表。"""
+        raw_list = raw_resp.get("share_error_files") or raw_resp.get("error_files") or []
+        if not isinstance(raw_list, list):
+            return []
+        parsed: List[Dict[str, Any]] = []
+        for entry in raw_list:
+            if isinstance(entry, dict):
+                fid = str(entry.get("id") or entry.get("file_id") or "").strip()
+                name = str(entry.get("name") or entry.get("file_name") or fid).strip()
+                path = str(entry.get("path") or (f"/{name}" if name else "")).strip()
+                reason = str(
+                    entry.get("message")
+                    or entry.get("error_description")
+                    or entry.get("reason")
+                    or ((entry.get("audit") or {}).get("message") if isinstance(entry.get("audit"), dict) else "")
+                    or "迅雷分享接口标记该文件不可分享 (share_error_files)"
+                ).strip()
+                status = str(
+                    entry.get("error")
+                    or entry.get("status")
+                    or ((entry.get("audit") or {}).get("status") if isinstance(entry.get("audit"), dict) else "")
+                    or "share_error_files"
+                ).strip()
+                parsed.append({
+                    "file_id": fid,
+                    "name": name,
+                    "path": path,
+                    "is_dir": entry.get("kind") == "drive#folder",
+                    "status": status,
+                    "reason": reason,
+                })
+            elif isinstance(entry, str) and entry.strip():
+                fid = entry.strip()
+                parsed.append({
+                    "file_id": fid,
+                    "name": fid,
+                    "path": fid,
+                    "is_dir": False,
+                    "status": "share_error_files",
+                    "reason": "迅雷分享接口标记该文件不可分享 (share_error_files)",
+                })
+        return parsed
+
+    def scan_flagged_files(
+        self,
+        file_ids: List[Any],
+        *,
+        max_depth: int = 4,
+        max_dirs: int = 30,
+    ) -> Dict[str, Any]:
+        """递归扫描待分享迅雷文件/目录（带 with_audit=true），找出所有被标记不可分享或未完成的子文件。"""
+        clean_ids = [str(f).strip() for f in (file_ids or []) if str(f).strip()]
+        flagged: List[Dict[str, Any]] = []
+        seen_flag_ids: Set[str] = set()
+        visited_dirs: Set[str] = set()
+        queue: List[Tuple[str, str, int]] = []
+        scanned_dirs = 0
+        truncated = False
+
+        def _record(item_id: str, name: str, path: str, is_dir: bool, status: str, reason: str) -> None:
+            if not item_id or item_id in seen_flag_ids:
+                return
+            seen_flag_ids.add(item_id)
+            flagged.append({
+                "file_id": item_id,
+                "name": name,
+                "path": path,
+                "is_dir": is_dir,
+                "status": status,
+                "reason": reason,
+            })
+
+        # 1) 先查顶层目标自身的元数据（单文件接口始终返回完整 audit）
+        target_items: List[Dict[str, Any]] = []
+        for fid in clean_ids:
+            try:
+                meta = self._request_pan(
+                    "GET",
+                    f"https://api-pan.xunlei.com/drive/v1/files/{fid}",
+                    action="GET:/drive/v1/files",
+                )
+            except Exception:
+                meta = None
+            if not isinstance(meta, dict) or meta.get("error_code") or not meta.get("id"):
+                continue
+            name = str(meta.get("name") or fid)
+            is_dir = meta.get("kind") == "drive#folder"
+            rel_path = f"/{name}"
+            target_items.append({
+                "file_id": fid,
+                "name": name,
+                "path": rel_path,
+                "is_dir": is_dir,
+            })
+            is_flag, st, reason = self._extract_file_flag(meta)
+            if is_flag:
+                _record(fid, name, rel_path, is_dir, st, reason)
+            if is_dir and fid not in visited_dirs:
+                visited_dirs.add(fid)
+                queue.append((fid, rel_path, 1))
+
+        # 2) BFS 递归扫描子目录（带 with_audit=true）
+        while queue:
+            if scanned_dirs >= max_dirs:
+                truncated = True
+                break
+            cur_id, cur_path, depth = queue.pop(0)
+            scanned_dirs += 1
+            page_token = ""
+            for _ in range(3):
+                params: Dict[str, Any] = {
+                    "parent_id": cur_id,
+                    "limit": 200,
+                    "with_audit": "true",
+                    "filters": json.dumps({"trashed": {"eq": False}}),
+                }
+                if page_token:
+                    params["page_token"] = page_token
+                try:
+                    res = self._request_pan(
+                        "GET",
+                        "https://api-pan.xunlei.com/drive/v1/files",
+                        params=params,
+                        action="GET:/drive/v1/files",
+                    )
+                except Exception:
+                    break
+                if not isinstance(res, dict) or res.get("error_code"):
+                    break
+                for raw in res.get("files") or []:
+                    if raw.get("trashed"):
+                        continue
+                    cid = str(raw.get("id") or "")
+                    cname = str(raw.get("name") or "")
+                    cis_dir = raw.get("kind") == "drive#folder"
+                    cpath = f"{cur_path.rstrip('/')}/{cname}" if cname else cur_path
+                    is_flag, st, reason = self._extract_file_flag(raw)
+                    if is_flag:
+                        _record(cid, cname, cpath, cis_dir, st, reason)
+                    if cis_dir and cid and depth < max_depth and cid not in visited_dirs:
+                        visited_dirs.add(cid)
+                        queue.append((cid, cpath, depth + 1))
+                page_token = str(res.get("next_page_token") or "").strip()
+                if not page_token:
+                    break
+
+        return {
+            "flagged_files": flagged,
+            "scanned_dirs": scanned_dirs,
+            "scan_truncated": truncated,
+            "target_items": target_items,
+        }
+
+    def diff_share_hidden_files(
+        self,
+        file_ids: List[Any],
+        share_url: str,
+        *,
+        max_depth: int = 4,
+        max_dirs: int = 25,
+    ) -> Dict[str, Any]:
+        """
+        将盘内待分享目录树与刚生成的迅雷分享页目录树做同步 BFS 差集比对，
+        精准找出被迅雷静默隐藏、在分享页无法展示的子文件/子目录（如 368.mov）。
+        """
+        clean_ids = [str(f).strip() for f in (file_ids or []) if str(f).strip()]
+        if not clean_ids or not share_url:
+            return {"hidden_files": [], "compared_dirs": 0, "truncated": False}
+
+        share_id, pwd = self._parse_share_url(share_url)
+        if not share_id:
+            return {"hidden_files": [], "compared_dirs": 0, "truncated": False}
+
+        # 1) 获取分享顶层列表与 pass_code_token
+        share_root = self._request_pan(
+            "GET",
+            "https://api-pan.xunlei.com/drive/v1/share",
+            params={
+                "share_id": share_id,
+                "pass_code": pwd,
+                "limit": 200,
+                "pass_code_token": "",
+                "page_token": "",
+                "thumbnail_size": "SIZE_SMALL",
+            },
+            action="GET:/drive/v1/share",
+        ) or {}
+        if (
+            not isinstance(share_root, dict)
+            or share_root.get("error_code")
+            or share_root.get("share_status") != "OK"
+            or not isinstance(share_root.get("files"), list)
+        ):
+            return {"hidden_files": [], "compared_dirs": 0, "truncated": False}
+
+        pass_code_token = str(share_root.get("pass_code_token") or "")
+        share_root_files = share_root.get("files") or []
+        share_root_by_id = {str(f.get("id") or ""): f for f in share_root_files if f.get("id")}
+
+        hidden: List[Dict[str, Any]] = []
+        seen_hidden: Set[str] = set()
+        queue: List[Tuple[str, str, int]] = []  # (dir_id, rel_path, depth)
+        visited: Set[str] = set()
+        compared_dirs = 0
+        truncated = False
+
+        def _add_hidden(fid: str, name: str, path: str, is_dir: bool) -> None:
+            if not fid or fid in seen_hidden:
+                return
+            seen_hidden.add(fid)
+            hidden.append({
+                "file_id": fid,
+                "name": name,
+                "path": path,
+                "is_dir": is_dir,
+                "status": "hidden_in_share",
+                "reason": "文件在网盘目录中存在，但在生成的分享页中被迅雷隐藏不可展示",
+            })
+
+        # 2) 比对顶层目标（仅在分享顶层未分页截断时做顶层差集）
+        root_truncated = bool(share_root.get("next_page_token"))
+        for fid in clean_ids:
+            try:
+                meta = self._request_pan(
+                    "GET",
+                    f"https://api-pan.xunlei.com/drive/v1/files/{fid}",
+                    action="GET:/drive/v1/files",
+                )
+            except Exception:
+                meta = None
+            if not isinstance(meta, dict) or meta.get("error_code") or not meta.get("id"):
+                continue
+            name = str(meta.get("name") or fid)
+            is_dir = meta.get("kind") == "drive#folder"
+            rel_path = f"/{name}"
+            if fid not in share_root_by_id:
+                if not root_truncated:
+                    _add_hidden(fid, name, rel_path, is_dir)
+                continue
+            if is_dir and fid not in visited:
+                visited.add(fid)
+                queue.append((fid, rel_path, 1))
+
+        # 3) 同步 BFS 逐层比对盘内子项 vs 分享页子项（任一侧异常或分页超限时跳过该目录避免误报）
+        while queue:
+            if compared_dirs >= max_dirs:
+                truncated = True
+                break
+            cur_id, cur_path, depth = queue.pop(0)
+            compared_dirs += 1
+
+            # 3a) 拉取盘内子项（最多翻 5 页 = 1000 项）
+            disk_items: List[Dict[str, Any]] = []
+            disk_ok = True
+            disk_more = False
+            pt = ""
+            for _ in range(5):
+                params: Dict[str, Any] = {
+                    "parent_id": cur_id,
+                    "limit": 200,
+                    "filters": json.dumps({"trashed": {"eq": False}}),
+                }
+                if pt:
+                    params["page_token"] = pt
+                try:
+                    d_res = self._request_pan(
+                        "GET",
+                        "https://api-pan.xunlei.com/drive/v1/files",
+                        params=params,
+                        action="GET:/drive/v1/files",
+                    )
+                except Exception:
+                    disk_ok = False
+                    break
+                if not isinstance(d_res, dict) or d_res.get("error_code"):
+                    disk_ok = False
+                    break
+                for raw in d_res.get("files") or []:
+                    if not raw.get("trashed"):
+                        disk_items.append(raw)
+                pt = str(d_res.get("next_page_token") or "").strip()
+                if not pt:
+                    break
+            else:
+                if pt:
+                    disk_more = True
+
+            if not disk_ok or disk_more:
+                if disk_more:
+                    truncated = True
+                continue
+
+            # 3b) 拉取分享页同目录子项（GET /drive/v1/share/detail，最多翻 5 页 = 1000 项）
+            share_items: List[Dict[str, Any]] = []
+            share_ok = True
+            share_more = False
+            spt = ""
+            for _ in range(5):
+                s_params: Dict[str, Any] = {
+                    "share_id": share_id,
+                    "parent_id": cur_id,
+                    "pass_code_token": pass_code_token,
+                    "limit": 200,
+                    "page_token": spt,
+                    "thumbnail_size": "SIZE_SMALL",
+                }
+                try:
+                    s_res = self._request_pan(
+                        "GET",
+                        "https://api-pan.xunlei.com/drive/v1/share/detail",
+                        params=s_params,
+                        action="GET:/drive/v1/share/detail",
+                    )
+                except Exception:
+                    share_ok = False
+                    break
+                if not isinstance(s_res, dict) or s_res.get("error_code"):
+                    share_ok = False
+                    break
+                share_items.extend(s_res.get("files") or [])
+                spt = str(s_res.get("next_page_token") or "").strip()
+                if not spt:
+                    break
+            else:
+                if spt:
+                    share_more = True
+
+            if not share_ok or share_more:
+                if share_more:
+                    truncated = True
+                continue
+
+            share_by_id = {str(x.get("id") or ""): x for x in share_items if x.get("id")}
+            for raw in disk_items:
+                cid = str(raw.get("id") or "")
+                cname = str(raw.get("name") or "")
+                cis_dir = raw.get("kind") == "drive#folder"
+                cpath = f"{cur_path.rstrip('/')}/{cname}" if cname else cur_path
+                if not cid:
+                    continue
+                if cid not in share_by_id:
+                    _add_hidden(cid, cname, cpath, cis_dir)
+                elif cis_dir and depth < max_depth and cid not in visited:
+                    visited.add(cid)
+                    queue.append((cid, cpath, depth + 1))
+
+        return {
+            "hidden_files": hidden,
+            "compared_dirs": compared_dirs,
+            "truncated": truncated,
+        }
+
     def create_share_for_files(self, file_ids: List[Any], title: str = "") -> Optional[str]:
-        """将一个或多个迅雷文件 ID 直接打包生成永久有效分享链接（expiration_days=-1）。"""
+        """将一个或多个迅雷文件 ID 直接打包生成永久有效分享链接（expiration_days=-1），并完整保留上游响应与拦截详情。"""
         self.last_error = ""
+        self.last_share_detail = {}
         clean_ids = [str(f).strip() for f in (file_ids or []) if str(f).strip()]
         if not clean_ids:
             self.last_error = "未提供有效的迅雷文件 ID"
+            self.last_share_detail = {
+                "success": False,
+                "share_url": None,
+                "upstream_http_status": None,
+                "upstream_code": None,
+                "upstream_error": "invalid_params",
+                "upstream_message": self.last_error,
+                "upstream_details": None,
+                "block_type": "invalid_params",
+                "block_type_label": "参数缺失",
+                "flagged_files": [],
+            }
             return None
 
         try:
@@ -878,24 +1323,389 @@ class XunleiPanClient(BasePanClient):
                 },
                 action="POST:/drive/v1/share",
             )
-            if not share_result or share_result.get("error_code") or not share_result.get("share_url"):
-                err_msg = (share_result or {}).get("error_description") or (share_result or {}).get("error_code") or "创建分享失败"
-                self.last_error = f"迅雷网盘创建分享失败: {err_msg}"
-                logger.error("%s", self.last_error)
+            http_status = getattr(self, "_last_http_status", None)
+            res_dict = share_result if isinstance(share_result, dict) else {}
+            native_error_files = self._parse_share_error_files(res_dict)
+            if not res_dict or res_dict.get("error_code") or not res_dict.get("share_url"):
+                upstream_code = res_dict.get("error_code") if res_dict.get("error_code") is not None else http_status
+                upstream_error = str(res_dict.get("error") or "").strip()
+                upstream_msg = str(
+                    res_dict.get("error_description")
+                    or res_dict.get("message")
+                    or upstream_error
+                    or self.last_error
+                    or "创建分享失败"
+                ).strip()
+                upstream_details = res_dict.get("error_details")
+                if upstream_details is None:
+                    extra_keys = {
+                        k: v for k, v in res_dict.items()
+                        if k not in ("error_code", "error", "error_description", "message") and v not in (None, "", [], {})
+                    }
+                    upstream_details = extra_keys or None
+
+                block_type, block_label = self._classify_share_error(
+                    http_status=http_status,
+                    upstream_code=upstream_code,
+                    upstream_error=upstream_error,
+                    upstream_message=upstream_msg,
+                    upstream_details=upstream_details,
+                    flagged_files=native_error_files,
+                )
+                code_suffix = f" (code={upstream_code})" if upstream_code is not None else ""
+                self.last_error = f"迅雷网盘创建分享失败: {upstream_msg}{code_suffix}"
+                self.last_share_detail = {
+                    "success": False,
+                    "share_url": None,
+                    "upstream_http_status": http_status,
+                    "upstream_code": upstream_code,
+                    "upstream_error": upstream_error,
+                    "upstream_message": upstream_msg,
+                    "upstream_details": upstream_details,
+                    "block_type": block_type,
+                    "block_type_label": block_label,
+                    "flagged_files": native_error_files,
+                }
+                logger.error("%s | raw=%s", self.last_error, res_dict)
                 return None
 
-            final_url = str(share_result["share_url"]).strip()
-            pass_code = str(share_result.get("pass_code") or "").strip()
+            final_url = str(res_dict["share_url"]).strip()
+            pass_code = str(res_dict.get("pass_code") or "").strip()
             if pass_code and "pwd=" not in final_url:
                 final_url = f"{final_url}?pwd={pass_code}"
+            parsed_sid, _ = self._parse_share_url(final_url)
+            share_id_val = str(res_dict.get("share_id") or parsed_sid or "").strip()
+            self.last_share_detail = {
+                "success": True,
+                "share_url": final_url,
+                "share_id": share_id_val,
+                "upstream_http_status": http_status or 200,
+                "upstream_code": 0,
+                "upstream_error": "",
+                "upstream_message": "ok",
+                "upstream_details": None,
+                "block_type": "file_flagged" if native_error_files else "",
+                "block_type_label": "部分文件被迅雷标记不可分享 (share_error_files)" if native_error_files else "",
+                "flagged_files": native_error_files,
+            }
             return final_url
         except Exception as exc:
             self.last_error = f"迅雷网盘创建分享异常: {exc}"
+            self.last_share_detail = {
+                "success": False,
+                "share_url": None,
+                "upstream_http_status": getattr(self, "_last_http_status", None),
+                "upstream_code": None,
+                "upstream_error": "exception",
+                "upstream_message": str(exc),
+                "upstream_details": None,
+                "block_type": "unknown",
+                "block_type_label": "请求异常",
+                "flagged_files": [],
+            }
             logger.error("迅雷网盘创建分享异常: %s", exc)
             return None
 
+    def cancel_share(self, share_id_or_url: str) -> bool:
+        """撤销一条迅雷网盘分享链接（POST /drive/v1/share:batchDelete）。"""
+        self.last_error = ""
+        raw = str(share_id_or_url or "").strip()
+        if not raw:
+            self.last_error = "缺少迅雷 share_id"
+            return False
+        if raw.startswith("http"):
+            sid, _ = self._parse_share_url(raw)
+        else:
+            sid = raw
+        if not sid:
+            self.last_error = f"无法解析迅雷 share_id: {raw}"
+            return False
+        try:
+            res = self._request_pan(
+                "POST",
+                "https://api-pan.xunlei.com/drive/v1/share:batchDelete",
+                payload={"ids": [sid]},
+                action="POST:/drive/v1/share:batchDelete",
+            )
+            if isinstance(res, dict) and res.get("error_code"):
+                err_msg = res.get("error_description") or res.get("error") or res.get("error_code")
+                self.last_error = f"撤销迅雷分享失败: {err_msg}"
+                logger.warning("%s (share_id=%s)", self.last_error, sid)
+                return False
+            logger.info("已撤销迅雷网盘分享: share_id=%s", sid)
+            return True
+        except Exception as exc:
+            self.last_error = f"撤销迅雷分享异常: {exc}"
+            logger.warning("%s", self.last_error)
+            return False
+
+    def get_download_info(self, file_id: str, *, prefer_http: bool = True) -> Dict[str, Any]:
+        """复用当前迅雷账号凭证获取单个文件的下载直链与元数据（GET /drive/v1/files/{id}?usage=FETCH）。"""
+        self.last_error = ""
+        fid = str(file_id or "").strip()
+        if not fid:
+            self.last_error = "请提供迅雷文件 file_id"
+            return {"success": False, "message": self.last_error}
+
+        try:
+            info = self._request_pan(
+                "GET",
+                f"https://api-pan.xunlei.com/drive/v1/files/{fid}",
+                params={"space": "", "usage": "FETCH"},
+                action="GET:/drive/v1/files/{id}",
+            )
+        except Exception as exc:
+            self.last_error = f"查询迅雷文件下载信息异常: {exc}"
+            return {"success": False, "message": self.last_error}
+
+        if not isinstance(info, dict) or info.get("error_code"):
+            err_msg = (info or {}).get("error_description") or (info or {}).get("error") or "获取迅雷文件信息失败"
+            self.last_error = f"获取迅雷下载直链失败: {err_msg}"
+            return {
+                "success": False,
+                "message": self.last_error,
+                "upstream_code": (info or {}).get("error_code") if isinstance(info, dict) else None,
+            }
+
+        if info.get("kind") == "drive#folder":
+            self.last_error = f"目标是文件夹而非单个文件，无法直接下载: {info.get('name') or fid}"
+            return {"success": False, "message": self.last_error}
+
+        links = info.get("links") if isinstance(info.get("links"), dict) else {}
+        oct_url = str(((links.get("application/octet-stream") or {}) if isinstance(links.get("application/octet-stream"), dict) else {}).get("url") or "").strip()
+        raw_url = str(info.get("web_content_link") or oct_url).strip()
+        if not raw_url:
+            self.last_error = f"迅雷接口未返回有效下载直链（文件可能被禁止下载或未完成上传）: {info.get('name') or fid}"
+            return {"success": False, "message": self.last_error}
+
+        http_url = "http://" + raw_url[len("https://"):] if raw_url.startswith("https://") else raw_url
+        https_url = raw_url if raw_url.startswith("https://") else ("https://" + raw_url[len("http://"):] if raw_url.startswith("http://") else raw_url)
+        cdn_host = urllib.parse.urlparse(raw_url).netloc
+        download_url = http_url if prefer_http else https_url
+        fallback_url = https_url if prefer_http else http_url
+
+        return {
+            "success": True,
+            "message": "ok",
+            "file_id": str(info.get("id") or fid),
+            "name": str(info.get("name") or "").strip(),
+            "path": str(info.get("id") or fid),
+            "parent_dir": str(info.get("parent_id") or "").strip(),
+            "size_bytes": int(info.get("size") or 0),
+            "download_url": download_url,
+            "fallback_url": fallback_url,
+            "cdn_host": cdn_host,
+            "recommended_headers": {"User-Agent": _DOWNLOAD_USER_AGENT},
+            "requires_account_cookie": False,
+            "note": "迅雷直链下载无需额外 Cookie，但必须携带 recommended_headers 中的 User-Agent；优先走 http 协议以避免边缘节点 TLS 断连。",
+        }
+
+    def download_file(
+        self,
+        file_id: str,
+        local_path: str,
+        *,
+        max_size_bytes: Optional[int] = None,
+        max_node_switches: int = 6,
+        slow_window_sec: float = 4.0,
+        min_speed_bps: int = 250 * 1024,
+        timeout: int = 180,
+        prefetched_info: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """复用当前迅雷账号凭证流式下载单个文件到本地（自动切换慢速/断连 CDN 节点 + HTTP Range 断点续传）。"""
+        self.last_error = ""
+        info = (
+            prefetched_info
+            if isinstance(prefetched_info, dict) and prefetched_info.get("success") and prefetched_info.get("download_url")
+            else self.get_download_info(file_id, prefer_http=True)
+        )
+        if not info.get("success"):
+            return info
+
+        def _cleanup_partial() -> None:
+            try:
+                if local_path and os.path.isfile(local_path):
+                    os.remove(local_path)
+            except OSError:
+                pass
+
+        expected_size = int(info.get("size_bytes") or 0)
+        if max_size_bytes and expected_size > int(max_size_bytes):
+            limit_mb = int(max_size_bytes) / (1024 * 1024)
+            actual_mb = expected_size / (1024 * 1024)
+            self.last_error = f"文件体积 {actual_mb:.1f} MB 超过服务端单文件上限 ({limit_mb:.0f} MB)"
+            return {"success": False, "message": self.last_error, "size_bytes": expected_size}
+
+        parent_local = os.path.dirname(os.path.abspath(local_path))
+        if parent_local:
+            os.makedirs(parent_local, exist_ok=True)
+
+        total_t0 = time.time()
+        deadline = total_t0 + max(30, int(timeout or 180))
+        offset = 0
+        seen_slow_hosts: Set[str] = set()
+        node_switches = 0
+        last_host = str(info.get("cdn_host") or "")
+        last_attempt_err = ""
+        max_attempts = max(1, int(max_node_switches or 6))
+
+        try:
+            with open(local_path, "wb") as fh:
+                for attempt in range(1, max_attempts + 1):
+                    if time.time() >= deadline:
+                        last_attempt_err = f"下载总耗时超过上限 ({timeout}s)"
+                        break
+
+                    if attempt > 1:
+                        node_switches += 1
+                        # 尝试刷新 usage=FETCH 拿到不同 CDN 边缘节点，避开已标记的慢节点
+                        refreshed = None
+                        for _pick in range(2):
+                            cand = self.get_download_info(file_id, prefer_http=True)
+                            if cand.get("success"):
+                                refreshed = cand
+                                if cand.get("cdn_host") not in seen_slow_hosts:
+                                    break
+                                time.sleep(0.25)
+                        if refreshed and refreshed.get("success"):
+                            info = refreshed
+
+                    is_last_attempt = attempt >= max_attempts
+                    cdn_host = str(info.get("cdn_host") or "")
+                    last_host = cdn_host
+                    # 优先 http 协议避免边缘节点 TLS 断连；若前面 http 断连且到最后一轮则允许尝试 https 兜底
+                    target_url = str(info["download_url"])
+                    if is_last_attempt and last_attempt_err and info.get("fallback_url") and cdn_host in seen_slow_hosts:
+                        target_url = str(info["fallback_url"])
+
+                    req_headers = {"User-Agent": _DOWNLOAD_USER_AGENT}
+                    if offset > 0:
+                        req_headers["Range"] = f"bytes={offset}-"
+
+                    attempt_t0 = time.time()
+                    attempt_bytes = 0
+                    switched_for_slow = False
+                    last_attempt_err = ""
+
+                    try:
+                        read_timeout = 8 if not is_last_attempt else max(20, int(deadline - time.time()))
+                        with requests.get(
+                            target_url,
+                            headers=req_headers,
+                            stream=True,
+                            timeout=(6, read_timeout),
+                            allow_redirects=True,
+                        ) as resp:
+                            if offset > 0 and resp.status_code == 200:
+                                # 服务器忽略 Range 从头下发，重置文件指针从 0 覆盖
+                                fh.seek(0)
+                                fh.truncate(0)
+                                offset = 0
+                            elif offset > 0 and resp.status_code == 206:
+                                # 核验 Content-Range 起始偏移，防止异常 CDN 节点返回错位分片污染文件
+                                cr_hdr = str((getattr(resp, "headers", None) or {}).get("Content-Range") or "").strip()
+                                if cr_hdr:
+                                    cr_low = cr_hdr.lower()
+                                    if cr_low.startswith("bytes 0-"):
+                                        fh.seek(0)
+                                        fh.truncate(0)
+                                        offset = 0
+                                    elif not cr_low.startswith(f"bytes {offset}-"):
+                                        last_attempt_err = f"Content-Range 起始偏移不匹配 (expected={offset}, got={cr_hdr})"
+                                        seen_slow_hosts.add(cdn_host)
+                                        continue
+                            elif resp.status_code not in (200, 206):
+                                last_attempt_err = f"HTTP {resp.status_code} ({cdn_host})"
+                                seen_slow_hosts.add(cdn_host)
+                                continue
+
+                            for chunk in resp.iter_content(chunk_size=64 * 1024):
+                                if not chunk:
+                                    continue
+                                if max_size_bytes and (offset + len(chunk)) > int(max_size_bytes):
+                                    self.last_error = f"下载体积超过上限 ({int(max_size_bytes) // (1024 * 1024)} MB)，已中止"
+                                    fh.close()
+                                    _cleanup_partial()
+                                    return {"success": False, "message": self.last_error}
+                                fh.write(chunk)
+                                offset += len(chunk)
+                                attempt_bytes += len(chunk)
+
+                                now = time.time()
+                                if now >= deadline:
+                                    last_attempt_err = f"下载总耗时超过上限 ({timeout}s)"
+                                    break
+
+                                # 慢节点自动切换检测：前 slow_window_sec 秒均速低于 min_speed_bps 且剩余超过 1MB
+                                if not is_last_attempt and slow_window_sec > 0 and min_speed_bps > 0:
+                                    elapsed_cur = now - attempt_t0
+                                    remaining = (expected_size - offset) if expected_size > 0 else (2 * 1024 * 1024)
+                                    if elapsed_cur >= slow_window_sec and remaining > 1024 * 1024:
+                                        cur_bps = attempt_bytes / max(elapsed_cur, 0.001)
+                                        if cur_bps < min_speed_bps:
+                                            logger.info(
+                                                "迅雷慢节点探测触发换节点: host=%s speed=%.1f KB/s offset=%d/%d",
+                                                cdn_host,
+                                                cur_bps / 1024.0,
+                                                offset,
+                                                expected_size,
+                                            )
+                                            seen_slow_hosts.add(cdn_host)
+                                            switched_for_slow = True
+                                            break
+                    except Exception as exc:
+                        last_attempt_err = f"{type(exc).__name__}: {str(exc)[:120]}"
+                        if cdn_host:
+                            seen_slow_hosts.add(cdn_host)
+                        continue
+
+                    if switched_for_slow:
+                        continue
+
+                    # 判断是否已完整下载
+                    if expected_size > 0:
+                        if offset >= expected_size:
+                            break
+                        last_attempt_err = f"连接提前结束 ({offset}/{expected_size} 字节)"
+                        continue
+                    if offset > 0:
+                        break
+        except Exception as exc:
+            _cleanup_partial()
+            self.last_error = f"迅雷网盘流式下载写入异常: {exc}"
+            return {"success": False, "message": self.last_error}
+
+        if offset <= 0:
+            _cleanup_partial()
+            self.last_error = f"迅雷网盘下载失败: {last_attempt_err or '未收到文件内容'}"
+            return {"success": False, "message": self.last_error, "cdn_host": last_host, "node_switches": node_switches}
+        if expected_size > 0 and offset != expected_size:
+            _cleanup_partial()
+            self.last_error = (
+                f"迅雷网盘下载不完整: 预期 {expected_size} 字节，实际 {offset} 字节"
+                f"{' (' + last_attempt_err + ')' if last_attempt_err else ''}"
+            )
+            return {"success": False, "message": self.last_error, "cdn_host": last_host, "node_switches": node_switches}
+
+        elapsed = max(time.time() - total_t0, 0.001)
+        speed_mbps = round(offset / (1024 * 1024) / elapsed, 2)
+        return {
+            "success": True,
+            "message": "ok",
+            "file_id": info["file_id"],
+            "name": info["name"],
+            "path": info["path"],
+            "parent_dir": info["parent_dir"],
+            "size_bytes": offset,
+            "local_path": local_path,
+            "duration_sec": round(elapsed, 2),
+            "speed_mbps": speed_mbps,
+            "cdn_host": last_host,
+            "node_switches": node_switches,
+        }
+
     def list_dir(self, dir_id_or_path: str = "", limit: int = 100) -> Dict[str, Any]:
-        """列出迅雷云盘指定目录 ID 下的直接子文件夹与文件（过滤已删除项）。"""
+        """列出迅雷云盘指定目录 ID 下的直接子文件夹与文件（带 with_audit=true 审核状态，过滤已删除项）。"""
         self.last_error = ""
         norm_id = "" if dir_id_or_path in ("0", "/", "root", None) else str(dir_id_or_path).strip()
         try:
@@ -905,6 +1715,7 @@ class XunleiPanClient(BasePanClient):
                 params={
                     "parent_id": norm_id,
                     "limit": max(1, min(int(limit or 100), 200)),
+                    "with_audit": "true",
                     "filters": json.dumps({"trashed": {"eq": False}}),
                 },
                 action="GET:/drive/v1/files",
@@ -921,6 +1732,7 @@ class XunleiPanClient(BasePanClient):
                 mod = str(raw.get("modified_time") or raw.get("created_time") or "")
                 updated = mod[:16].replace("T", " ") if len(mod) >= 16 else mod
                 fid = str(raw.get("id") or "")
+                is_flag, audit_st, audit_msg = self._extract_file_flag(raw)
                 items.append({
                     "id": fid,
                     "path": fid,
@@ -928,6 +1740,11 @@ class XunleiPanClient(BasePanClient):
                     "is_dir": raw.get("kind") == "drive#folder",
                     "size_bytes": int(raw.get("size") or 0),
                     "updated_at": updated,
+                    "phase": str(raw.get("phase") or ""),
+                    "shareable": not is_flag,
+                    "flagged": is_flag,
+                    "audit_status": audit_st,
+                    "audit_message": audit_msg,
                 })
             items.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"].lower()))
             return {"success": True, "dir": norm_id, "items": items, "message": "ok"}
@@ -1675,6 +2492,7 @@ class XunleiPanClient(BasePanClient):
                 headers=headers,
                 timeout=20,
             )
+            self._last_http_status = int(getattr(response, "status_code", 0) or 0)
             raw_text = (getattr(response, "text", "") or "").strip()
             if response.ok and not raw_text:
                 return {}
@@ -1689,8 +2507,16 @@ class XunleiPanClient(BasePanClient):
                     or raw_text[:200]
                     or f"HTTP {response.status_code}"
                 )
+                err_code = data.get("error_code") if isinstance(data, dict) else None
                 self.last_error = f"HTTP {response.status_code}: {err_msg}"
-                logger.error("迅雷网盘接口响应异常 (%s %s): %s", response.status_code, url, err_msg)
+                logger.error(
+                    "迅雷网盘接口响应异常 (%s %s, error_code=%s): %s | body=%s",
+                    response.status_code,
+                    url,
+                    err_code,
+                    err_msg,
+                    raw_text[:300],
+                )
             return data if isinstance(data, dict) else {}
         except Exception as exc:
             self.last_error = f"迅雷网盘接口调用网络异常: {exc}"

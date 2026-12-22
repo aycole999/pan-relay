@@ -455,6 +455,28 @@ def _build_parser() -> argparse.ArgumentParser:
     nd_sh.add_argument("--save-as-resource", action="store_true", help="将新分享持久化写入资源库")
     nd_sh.add_argument("--apply-ad-source", action="store_true", help="同步设为该网盘自定义引流源链接")
     nd_sh.add_argument("--enable-injection", action="store_true", help="配合 --apply-ad-source 开启引流总开关")
+    nd_sh.add_argument("--abort-if-flagged", action="store_true", help="若检测到目录内有被屏蔽文件则自动撤回残缺分享链接")
+
+    nd_dl = nd_sub.add_parser("download-link", help="获取自有网盘单文件下载直链与配套请求头", parents=[common])
+    nd_dl.add_argument("target", help="百度完整路径/fs_id 或迅雷 file_id")
+    nd_dl.add_argument("--cloud", default="", help="网盘名")
+    nd_dl.add_argument("--account-id", type=int, default=None, help="指定账号 ID")
+    nd_dl.add_argument("--https", dest="prefer_https", action="store_true", help="迅雷直链优先返回 https 而非 http")
+
+    nd_rp = nd_sub.add_parser("repack", help="服务端原地加密打包单个云盘文件并回传（规避违规屏蔽）", parents=[common])
+    nd_rp.add_argument("target", help="百度完整路径/fs_id 或迅雷 file_id")
+    nd_rp.add_argument("--cloud", default="", help="网盘名")
+    nd_rp.add_argument("--account-id", type=int, default=None, help="指定账号 ID")
+    nd_rp.add_argument("--format", dest="archive_format", choices=["dzip", "7z", "zip"], default="dzip", help="输出格式（默认 dzip）")
+    nd_rp.add_argument("--password", default="888", help="加密密码（默认 888，传空串则不加密）")
+    nd_rp.add_argument("--output-name", default="", help="自定义输出文件名（可选）")
+    nd_rp.add_argument("--inner-name", default="", help="归档内部文件名（可选）")
+    nd_rp.add_argument("--dest-dir", default="", help="回传目标目录（默认与源文件同目录）")
+    nd_rp.add_argument("--keep-source", action="store_true", help="上传成功后保留原云盘文件（默认删除/隔离原文件）")
+    nd_rp.add_argument("--no-quarantine", action="store_true", help="百度遇 132 删除风控时不自动移入隔离目录")
+    nd_rp.add_argument("--quarantine-dir", default="/__AY_待清理隔离区", help="软删隔离目录（默认 /__AY_待清理隔离区）")
+    nd_rp.add_argument("--dzip-container", choices=["7z", "zip"], default="7z", help="dzip 底层容器（默认 7z）")
+    nd_rp.add_argument("--max-size-mb", type=int, default=None, help="单文件大小上限 MB（默认 500）")
 
     return parser
 
@@ -785,17 +807,59 @@ def main(argv: Optional[List[str]] = None) -> int:
                         save_as_resource=args.save_as_resource,
                         apply_as_ad_source=args.apply_ad_source,
                         enable_injection=args.enable_injection,
+                        abort_if_flagged=args.abort_if_flagged,
                     ),
                     as_json,
                     lambda p: print(f"分享链接: {(p.get('data') or {}).get('share_url') or ''}"),
                 )
+            if args.netdisk_cmd == "download-link":
+                return _emit(
+                    client.get_netdisk_download_link(
+                        args.target,
+                        cloud_name=args.cloud,
+                        account_id=args.account_id,
+                        prefer_http=not args.prefer_https,
+                    ),
+                    as_json,
+                    lambda p: print(json.dumps(p.get("data") or p, ensure_ascii=False, indent=2)),
+                )
+            if args.netdisk_cmd == "repack":
+                return _emit(
+                    client.repack_netdisk_file(
+                        args.target,
+                        cloud_name=args.cloud,
+                        account_id=args.account_id,
+                        archive_format=args.archive_format,
+                        password=args.password,
+                        output_name=args.output_name,
+                        inner_name=args.inner_name,
+                        dest_dir=args.dest_dir,
+                        delete_source=not args.keep_source,
+                        quarantine_on_delete_risk=not args.no_quarantine,
+                        quarantine_dir=args.quarantine_dir,
+                        dzip_container=args.dzip_container,
+                        max_size_mb=args.max_size_mb,
+                    ),
+                    as_json,
+                    lambda p: print(json.dumps(p.get("data") or p, ensure_ascii=False, indent=2)),
+                )
     except PanRelayAPIError as exc:
-        err_payload = {"success": False, "status_code": exc.status_code, "message": exc.message}
+        err_payload: Dict[str, Any] = {"success": False, "status_code": exc.status_code, "message": exc.message}
+        if isinstance(exc.payload, dict) and exc.payload.get("data") is not None:
+            err_payload["data"] = exc.payload.get("data")
         if as_json:
             print(json.dumps(err_payload, ensure_ascii=False, indent=2), file=sys.stderr)
         else:
             code_tag = f"[HTTP {exc.status_code}] " if exc.status_code else ""
             print(f"错误: {code_tag}{exc.message}", file=sys.stderr)
+            err_data = err_payload.get("data") if isinstance(err_payload.get("data"), dict) else {}
+            if err_data.get("block_type"):
+                print(f"  拦截类型: {err_data['block_type']} ({err_data.get('block_type_label', '')})", file=sys.stderr)
+            for ff in (err_data.get("flagged_files") or [])[:10]:
+                print(f"  标记文件: {ff.get('path') or ff.get('name')} (id={ff.get('file_id')}, {ff.get('reason') or ff.get('status')})", file=sys.stderr)
+            if isinstance(err_data.get("risk_control"), dict):
+                rc = err_data["risk_control"]
+                print(f"  风控提示: [{rc.get('code')}] {rc.get('hint') or rc.get('message')}", file=sys.stderr)
         return 1
     return 0
 

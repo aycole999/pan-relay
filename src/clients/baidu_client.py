@@ -22,7 +22,7 @@ from src.utils.netdisk_utils import extract_password_from_url
 logger = logging.getLogger(__name__)
 
 BAIDU_ERRNO_MAP: Dict[int, str] = {
-    -1: "链接失效、缺少提取码或触发访问频繁安全风控",
+    -1: "链接失效、缺少提取码或账号触发安全/违规风控",
     -4: "无效登录，请重新登录账号",
     -6: "Cookie已失效，请使用浏览器无痕模式重新获取",
     -7: "转存目录名包含非法字符（不能包含 < > | * ? \\ :）",
@@ -30,6 +30,7 @@ BAIDU_ERRNO_MAP: Dict[int, str] = {
     -9: "链接不存在或提取码错误",
     -10: "网盘总存储空间容量不足",
     -12: "提取码错误",
+    -16: "对不起，该文件已限制分享（违规或版权保护）",
     -62: "链接访问次数过多，请稍后再试",
     0: "操作成功",
     2: "目标目录不存在或文件不存在",
@@ -37,8 +38,15 @@ BAIDU_ERRNO_MAP: Dict[int, str] = {
     12: "转存文件数超过网盘单次限制",
     20: "目标目录配额不足",
     105: "所访问的分享页面不存在",
+    108: "文件名或文件夹名包含敏感词，请重命名后重试",
+    110: "分享操作过于频繁，请稍后再试",
     115: "该文件涉及敏感违规，禁止分享",
+    116: "分享链接不存在或已被取消",
+    117: "分享已过期",
+    118: "没有分享权限或账号分享功能受限",
     132: "账号触发百度安全风控，请浏览器登录网盘完成人机验证后重试",
+    2126: "文件名或目录名中含有敏感词，请修改名称后重试",
+    2161: "文件中含有违规内容，禁止分享",
     200025: "提取码已过期或验证失败",
 }
 
@@ -70,6 +78,9 @@ class BaiduPanClient(BasePanClient):
         self._set_cookie(credential)
         self.randsk = ""
         self.last_error = ""
+        self.last_errno: Optional[int] = None
+        self.last_risk_control: Optional[Dict[str, Any]] = None
+        self.last_share_detail: Dict[str, Any] = {}
         self._last_share_list: List[Dict[str, Any]] = []
         self.bdstoken = self._get_bdstoken()
 
@@ -416,6 +427,8 @@ class BaiduPanClient(BasePanClient):
 
     def del_file(self, file_path_list: List[str]) -> bool:
         self.last_error = ""
+        self.last_errno = None
+        self.last_risk_control = None
         if not file_path_list:
             return True
 
@@ -456,6 +469,7 @@ class BaiduPanClient(BasePanClient):
                 data=payload,
             )
             errno = data.get("errno")
+            self.last_errno = errno
             if errno == 0:
                 logger.info("百度网盘删除请求已提交: task=%s", data.get("taskid"))
                 return True
@@ -464,6 +478,16 @@ class BaiduPanClient(BasePanClient):
                 return True
             err_msg = get_baidu_errno_message(errno)
             self.last_error = f"{err_msg} (errno={errno})"
+            if errno == 132:
+                authwidget = data.get("authwidget") if isinstance(data.get("authwidget"), dict) else {}
+                self.last_risk_control = {
+                    "code": "RISK_CONTROL_VERIFY_REQUIRED",
+                    "errno": 132,
+                    "verify_scene": data.get("verify_scene"),
+                    "safetpl": str(authwidget.get("safetpl") or "filemanager"),
+                    "message": err_msg,
+                    "hint": "请在手机百度网盘 App 或浏览器完成一次人机验证解除删除风控，或改用 move 移入隔离目录替代删除。",
+                }
             logger.error("百度网盘删除失败: %s (%s)", err_msg, data)
             return False
         except Exception as exc:
@@ -801,10 +825,376 @@ class BaiduPanClient(BasePanClient):
     def _create_share(self, fs_id: int) -> Optional[str]:
         return self.create_share_for_files([fs_id])
 
+    @staticmethod
+    def _extract_item_flag(raw: Dict[str, Any]) -> Tuple[bool, str, str]:
+        """解析百度 api/list 文件条目上的黑名单/限制展示标记，返回 (is_flagged, status, reason)。"""
+        try:
+            black_tag = int(raw.get("black_tag") or 0)
+        except (TypeError, ValueError):
+            black_tag = 0
+        try:
+            unlist = int(raw.get("unlist") or 0)
+        except (TypeError, ValueError):
+            unlist = 0
+        if black_tag != 0:
+            return True, f"black_tag:{black_tag}", f"命中百度黑名单标记 (black_tag={black_tag})"
+        if unlist != 0:
+            return True, f"unlist:{unlist}", f"文件被标记不可展示或限制分享 (unlist={unlist})"
+        return False, "OK", ""
+
+    @staticmethod
+    def _classify_share_error(
+        *,
+        errno: Any,
+        show_msg: str,
+        flagged_files: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[str, str]:
+        """将百度 /share/set 返回的 errno 与 show_msg 归类为标准化 block_type 与中文标签。"""
+        flagged = flagged_files or []
+        try:
+            code = int(errno)
+        except (TypeError, ValueError):
+            code = None
+        msg_l = str(show_msg or "").lower()
+
+        if code in (108, 2126) or any(k in msg_l for k in ("敏感词", "文件名", "目录名", "名称包含")):
+            return "title_keyword", "标题/文件名关键词拦截"
+        if code in (-16, 115, 2161) or any(k in msg_l for k in ("禁止分享", "限制分享", "违规", "版权", "侵权")):
+            return "file_flagged", "文件被网盘标记不可分享"
+        if code in (110, 132, -62) or any(k in msg_l for k in ("频繁", "太多", "风控", "验证")):
+            return "rate_limited", "分享频控或账号安全风控"
+        if code in (-4, -6):
+            return "auth_expired", "账号 Cookie 登录态失效"
+        if code in (2, 105, 116):
+            return "not_found", "文件或目录不存在"
+        if code == 118:
+            return "rate_limited", "账号分享功能受限"
+        if code == -1:
+            if any(k in msg_l for k in ("违反", "禁用", "法规", "违规")):
+                return "file_flagged", "文件或账号触发违规禁分享"
+            return "rate_limited", "触发安全风控或分享受限"
+        if flagged:
+            return "file_flagged", "文件被网盘标记不可分享"
+        return "unknown", "未知分享失败原因"
+
+    def _resolve_paths_from_fsids(self, fs_ids: List[int]) -> List[Dict[str, Any]]:
+        """通过 /api/filemetas 将数字 fs_id 还原为 path / isdir / filename，便于递归扫描被标记文件。"""
+        if not fs_ids:
+            return []
+        try:
+            res = self._request(
+                "GET",
+                "https://pan.baidu.com/api/filemetas",
+                params={
+                    "target": "[]",
+                    "fsids": json.dumps(fs_ids),
+                    "dlink": 0,
+                    "web": 1,
+                    "channel": "chunlei",
+                    "clienttype": 0,
+                    "app_id": 250528,
+                },
+            )
+            if isinstance(res, dict) and res.get("errno") == 0:
+                return list(res.get("info") or res.get("list") or [])
+        except Exception as exc:
+            logger.debug("百度 filemetas 查询异常: %s", exc)
+        return []
+
+    def scan_flagged_files(
+        self,
+        paths_or_ids: List[Any],
+        *,
+        max_depth: int = 4,
+        max_dirs: int = 30,
+    ) -> Dict[str, Any]:
+        """递归扫描待分享百度文件/目录，检出命中 black_tag / unlist 标记的不可分享文件。"""
+        flagged: List[Dict[str, Any]] = []
+        seen_ids: set = set()
+        visited_dirs: set = set()
+        queue: List[Tuple[str, int]] = []
+        scanned_dirs = 0
+        truncated = False
+
+        def _record(fid: str, name: str, path: str, is_dir: bool, status: str, reason: str) -> None:
+            key = fid or path
+            if not key or key in seen_ids:
+                return
+            seen_ids.add(key)
+            flagged.append({
+                "file_id": fid,
+                "name": name,
+                "path": path,
+                "is_dir": is_dir,
+                "status": status,
+                "reason": reason,
+            })
+
+        target_paths: List[str] = []
+        numeric_ids: List[int] = []
+        for raw_t in (paths_or_ids or []):
+            s = str(raw_t or "").strip()
+            if not s:
+                continue
+            if s.startswith("/"):
+                target_paths.append("/" + s.strip("/"))
+            else:
+                try:
+                    numeric_ids.append(int(s))
+                except (TypeError, ValueError):
+                    continue
+
+        if numeric_ids:
+            for meta in self._resolve_paths_from_fsids(numeric_ids):
+                mpath = str(meta.get("path") or "").strip()
+                if mpath:
+                    target_paths.append(mpath)
+
+        # 1) 查询每个顶层路径所在父目录，获取自身的 black_tag / isdir
+        target_items: List[Dict[str, Any]] = []
+        parent_cache: Dict[str, List[Dict[str, Any]]] = {}
+        for tpath in target_paths:
+            if tpath == "/":
+                if "/" not in visited_dirs:
+                    visited_dirs.add("/")
+                    queue.append(("/", 1))
+                continue
+            parent = os.path.dirname(tpath) or "/"
+            fname = os.path.basename(tpath)
+            if parent not in parent_cache:
+                try:
+                    r = self._request(
+                        "GET",
+                        "https://pan.baidu.com/api/list",
+                        params={
+                            "dir": parent,
+                            "order": "name",
+                            "desc": 0,
+                            "web": 1,
+                            "limit": 1000,
+                            "channel": "chunlei",
+                            "clienttype": 0,
+                            "app_id": 250528,
+                        },
+                    )
+                    parent_cache[parent] = (r.get("list") or []) if isinstance(r, dict) and r.get("errno") == 0 else []
+                except Exception:
+                    parent_cache[parent] = []
+            matched_entry = next((it for it in parent_cache[parent] if it.get("server_filename") == fname), None)
+            if matched_entry:
+                is_flag, st, reason = self._extract_item_flag(matched_entry)
+                is_dir = bool(matched_entry.get("isdir"))
+                fid_str = str(matched_entry.get("fs_id") or "")
+                real_path = str(matched_entry.get("path") or tpath)
+                target_items.append({
+                    "file_id": fid_str,
+                    "name": fname,
+                    "path": real_path,
+                    "is_dir": is_dir,
+                })
+                if is_flag:
+                    _record(fid_str, fname, real_path, is_dir, st, reason)
+                if is_dir and tpath not in visited_dirs:
+                    visited_dirs.add(tpath)
+                    queue.append((tpath, 1))
+
+        # 2) BFS 递归扫描子目录
+        while queue:
+            if scanned_dirs >= max_dirs:
+                truncated = True
+                break
+            cur_dir, depth = queue.pop(0)
+            scanned_dirs += 1
+            try:
+                r = self._request(
+                    "GET",
+                    "https://pan.baidu.com/api/list",
+                    params={
+                        "dir": cur_dir,
+                        "order": "name",
+                        "desc": 0,
+                        "web": 1,
+                        "limit": 1000,
+                        "channel": "chunlei",
+                        "clienttype": 0,
+                        "app_id": 250528,
+                    },
+                )
+            except Exception:
+                continue
+            if not isinstance(r, dict) or r.get("errno") != 0:
+                continue
+            for raw in r.get("list") or []:
+                cname = str(raw.get("server_filename") or "")
+                cpath = str(raw.get("path") or f"{cur_dir.rstrip('/')}/{cname}")
+                cis_dir = bool(raw.get("isdir"))
+                is_flag, st, reason = self._extract_item_flag(raw)
+                if is_flag:
+                    _record(str(raw.get("fs_id") or ""), cname, cpath, cis_dir, st, reason)
+                if cis_dir and cpath and depth < max_depth and cpath not in visited_dirs:
+                    visited_dirs.add(cpath)
+                    queue.append((cpath, depth + 1))
+
+        return {
+            "flagged_files": flagged,
+            "scanned_dirs": scanned_dirs,
+            "scan_truncated": truncated,
+            "target_items": target_items,
+        }
+
+    def diff_share_hidden_files(
+        self,
+        paths_or_ids: List[Any],
+        share_url: str,
+        *,
+        max_depth: int = 4,
+        max_dirs: int = 25,
+    ) -> Dict[str, Any]:
+        """
+        将盘内待分享目录树与刚生成的百度分享页目录树做同步 BFS 差集比对，
+        检出在分享页中被百度隐藏不可展示的子文件/子目录。
+        """
+        if not paths_or_ids or not share_url:
+            return {"hidden_files": [], "compared_dirs": 0, "truncated": False}
+
+        surl, parsed_pwd = self._parse_share_url(share_url)
+        if not surl:
+            return {"hidden_files": [], "compared_dirs": 0, "truncated": False}
+        if parsed_pwd:
+            self._verify_pwd(surl, parsed_pwd)
+
+        self._last_share_list = []
+        share_info = self._get_share_page_info(surl)
+        if not share_info:
+            return {"hidden_files": [], "compared_dirs": 0, "truncated": False}
+
+        share_id, from_uk, _, _ = share_info
+        share_root_items = list(self._last_share_list or [])
+        share_root_by_id = {str(x.get("fs_id") or ""): x for x in share_root_items if x.get("fs_id")}
+        share_root_by_path = {str(x.get("path") or ""): x for x in share_root_items if x.get("path")}
+
+        # 还原盘内顶层目标路径
+        target_paths: List[str] = []
+        numeric_ids: List[int] = []
+        for raw_t in paths_or_ids:
+            s = str(raw_t or "").strip()
+            if not s:
+                continue
+            if s.startswith("/"):
+                target_paths.append("/" + s.strip("/"))
+            else:
+                try:
+                    numeric_ids.append(int(s))
+                except (TypeError, ValueError):
+                    continue
+        if numeric_ids:
+            for meta in self._resolve_paths_from_fsids(numeric_ids):
+                mpath = str(meta.get("path") or "").strip()
+                if mpath:
+                    target_paths.append(mpath)
+
+        hidden: List[Dict[str, Any]] = []
+        seen_hidden: set = set()
+        queue: List[Tuple[str, int]] = []
+        visited: set = set()
+        compared_dirs = 0
+        truncated = False
+
+        def _add_hidden(fid: str, name: str, path: str, is_dir: bool) -> None:
+            key = fid or path
+            if not key or key in seen_hidden:
+                return
+            seen_hidden.add(key)
+            hidden.append({
+                "file_id": fid,
+                "name": name,
+                "path": path,
+                "is_dir": is_dir,
+                "status": "hidden_in_share",
+                "reason": "文件在网盘目录中存在，但在生成的分享页中被百度隐藏不可展示",
+            })
+
+        parent_cache: Dict[str, List[Dict[str, Any]]] = {}
+        for tpath in target_paths:
+            if tpath == "/":
+                continue
+            parent = os.path.dirname(tpath) or "/"
+            fname = os.path.basename(tpath)
+            if parent not in parent_cache:
+                try:
+                    r = self._request(
+                        "GET",
+                        "https://pan.baidu.com/api/list",
+                        params={"dir": parent, "order": "name", "desc": 0, "web": 1, "limit": 1000, "channel": "chunlei", "clienttype": 0, "app_id": 250528},
+                    )
+                    parent_cache[parent] = (r.get("list") or []) if isinstance(r, dict) and r.get("errno") == 0 else []
+                except Exception:
+                    parent_cache[parent] = []
+            entry = next((it for it in parent_cache[parent] if it.get("server_filename") == fname), None)
+            if not entry:
+                continue
+            fid_str = str(entry.get("fs_id") or "")
+            real_path = str(entry.get("path") or tpath)
+            is_dir = bool(entry.get("isdir"))
+            if fid_str not in share_root_by_id and real_path not in share_root_by_path:
+                _add_hidden(fid_str, fname, real_path, is_dir)
+                continue
+            if is_dir and real_path not in visited:
+                visited.add(real_path)
+                queue.append((real_path, 1))
+
+        while queue:
+            if compared_dirs >= max_dirs:
+                truncated = True
+                break
+            cur_dir, depth = queue.pop(0)
+            compared_dirs += 1
+            try:
+                d_res = self._request(
+                    "GET",
+                    "https://pan.baidu.com/api/list",
+                    params={"dir": cur_dir, "order": "name", "desc": 0, "web": 1, "limit": 1000, "channel": "chunlei", "clienttype": 0, "app_id": 250528},
+                )
+            except Exception:
+                continue
+            if not isinstance(d_res, dict) or d_res.get("errno") != 0:
+                continue
+            disk_list = d_res.get("list") or []
+            if len(disk_list) >= 1000:
+                truncated = True
+                continue
+
+            share_list = self._list_share_subdir(surl, share_id, from_uk, cur_dir)
+            if share_list is None or len(share_list) >= 1000:
+                if share_list is not None and len(share_list) >= 1000:
+                    truncated = True
+                continue
+
+            share_by_id = {str(x.get("fs_id") or ""): x for x in share_list if x.get("fs_id")}
+            share_by_name = {str(x.get("server_filename") or ""): x for x in share_list if x.get("server_filename")}
+            for raw in disk_list:
+                fid_str = str(raw.get("fs_id") or "")
+                cname = str(raw.get("server_filename") or "")
+                cpath = str(raw.get("path") or f"{cur_dir.rstrip('/')}/{cname}")
+                cis_dir = bool(raw.get("isdir"))
+                if fid_str not in share_by_id and cname not in share_by_name:
+                    _add_hidden(fid_str, cname, cpath, cis_dir)
+                elif cis_dir and depth < max_depth and cpath not in visited:
+                    visited.add(cpath)
+                    queue.append((cpath, depth + 1))
+
+        return {
+            "hidden_files": hidden,
+            "compared_dirs": compared_dirs,
+            "truncated": truncated,
+        }
+
     def create_share_for_files(self, file_ids: List[Any], title: str = "") -> Optional[str]:
-        """将一个或多个百度网盘 fs_id 或网盘路径（以 / 开头）直接打包为永久有效分享链接（period=0）。"""
+        """将一个或多个百度网盘 fs_id 或网盘路径（以 / 开头）直接打包为永久有效分享链接（period=0），并保留上游原始诊断详情。"""
         self.last_error = ""
+        self.last_share_detail = {}
         clean_ids: List[int] = []
+        unresolved_paths: List[str] = []
         for fid in (file_ids or []):
             raw_s = str(fid or "").strip()
             if not raw_s:
@@ -814,6 +1204,7 @@ class BaiduPanClient(BasePanClient):
                 if resolved_id:
                     clean_ids.append(int(resolved_id))
                 else:
+                    unresolved_paths.append(raw_s)
                     logger.warning("百度网盘路径未找到对应 fs_id: %s", raw_s)
                 continue
             try:
@@ -821,7 +1212,23 @@ class BaiduPanClient(BasePanClient):
             except (TypeError, ValueError):
                 continue
         if not clean_ids:
-            self.last_error = "未提供有效的百度文件 fs_id 或有效网盘路径"
+            self.last_error = (
+                f"未找到对应的百度网盘路径: {', '.join(unresolved_paths)}"
+                if unresolved_paths
+                else "未提供有效的百度文件 fs_id 或有效网盘路径"
+            )
+            self.last_share_detail = {
+                "success": False,
+                "share_url": None,
+                "upstream_http_status": None,
+                "upstream_code": 2 if unresolved_paths else None,
+                "upstream_error": "path_not_found" if unresolved_paths else "invalid_params",
+                "upstream_message": self.last_error,
+                "upstream_details": {"unresolved_paths": unresolved_paths} if unresolved_paths else None,
+                "block_type": "not_found" if unresolved_paths else "invalid_params",
+                "block_type_label": "文件或目录不存在" if unresolved_paths else "参数缺失",
+                "flagged_files": [],
+            }
             return None
 
         if not self.bdstoken:
@@ -850,20 +1257,333 @@ class BaiduPanClient(BasePanClient):
                 params=params,
                 data=payload,
             )
-            errno = data.get("errno")
-            if errno == 0 and (data.get("shorturl") or data.get("link")):
-                link = data.get("shorturl") or data.get("link")
+            res_dict = data if isinstance(data, dict) else {}
+            errno = res_dict.get("errno")
+            if errno == 0 and (res_dict.get("shorturl") or res_dict.get("link")):
+                link = res_dict.get("shorturl") or res_dict.get("link")
                 if not link.startswith("http"):
                     link = f"https://pan.baidu.com/s/{link}"
-                return f"{link}?pwd={pwd}" if "?pwd=" not in link else link
-            err_msg = get_baidu_errno_message(errno)
-            self.last_error = f"百度网盘创建分享失败: {err_msg} (errno={errno})"
-            logger.error("百度网盘创建分享失败: %s (%s)", err_msg, data)
+                final_url = f"{link}?pwd={pwd}" if "?pwd=" not in link else link
+                self.last_share_detail = {
+                    "success": True,
+                    "share_url": final_url,
+                    "share_id": str(res_dict.get("shareid") or ""),
+                    "upstream_http_status": 200,
+                    "upstream_code": 0,
+                    "upstream_error": "",
+                    "upstream_message": "ok",
+                    "upstream_details": {"shareid": res_dict.get("shareid")} if res_dict.get("shareid") else None,
+                    "block_type": "",
+                    "block_type_label": "",
+                    "flagged_files": [],
+                }
+                return final_url
+
+            raw_show_msg = str(
+                res_dict.get("show_msg")
+                or res_dict.get("err_msg")
+                or res_dict.get("errmsg")
+                or ""
+            ).strip()
+            mapped_msg = get_baidu_errno_message(errno)
+            display_msg = raw_show_msg or mapped_msg
+            block_type, block_label = self._classify_share_error(errno=errno, show_msg=display_msg)
+            self.last_error = f"百度网盘创建分享失败: {display_msg} (errno={errno})"
+            extra_details = {
+                k: v for k, v in res_dict.items()
+                if k in ("request_id", "newno", "hitrisk", "err_msg", "show_msg", "errmsg") and v not in (None, "")
+            }
+            self.last_share_detail = {
+                "success": False,
+                "share_url": None,
+                "upstream_http_status": 200,
+                "upstream_code": errno,
+                "upstream_error": str(res_dict.get("newno") or ""),
+                "upstream_message": display_msg,
+                "upstream_details": extra_details or None,
+                "block_type": block_type,
+                "block_type_label": block_label,
+                "flagged_files": [],
+            }
+            logger.error("百度网盘创建分享失败: %s (errno=%s, raw=%s)", display_msg, errno, res_dict)
             return None
         except Exception as exc:
             self.last_error = f"百度网盘创建分享请求异常: {exc}"
+            self.last_share_detail = {
+                "success": False,
+                "share_url": None,
+                "upstream_http_status": None,
+                "upstream_code": None,
+                "upstream_error": "exception",
+                "upstream_message": str(exc),
+                "upstream_details": None,
+                "block_type": "unknown",
+                "block_type_label": "请求异常",
+                "flagged_files": [],
+            }
             logger.error("百度网盘创建分享请求异常: %s", exc)
             return None
+
+    def cancel_share(self, share_id: Any) -> bool:
+        """取消一条百度网盘分享链接（POST /share/cancel）。"""
+        self.last_error = ""
+        try:
+            sid_int = int(str(share_id or "").strip())
+        except (TypeError, ValueError):
+            self.last_error = f"无效的百度 share_id: {share_id}"
+            return False
+        if not self.bdstoken:
+            self.bdstoken = self._get_bdstoken()
+        try:
+            res = self._request(
+                "POST",
+                "https://pan.baidu.com/share/cancel",
+                params={
+                    "bdstoken": self.bdstoken,
+                    "channel": "chunlei",
+                    "clienttype": 0,
+                    "web": 1,
+                    "app_id": 250528,
+                },
+                data={"shareid_list": json.dumps([sid_int])},
+            )
+            if isinstance(res, dict) and res.get("errno") == 0:
+                logger.info("已取消百度网盘分享: share_id=%s", sid_int)
+                return True
+            errno = (res or {}).get("errno") if isinstance(res, dict) else None
+            self.last_error = f"取消百度分享失败: {get_baidu_errno_message(errno)} (errno={errno})"
+            logger.warning("%s", self.last_error)
+            return False
+        except Exception as exc:
+            self.last_error = f"取消百度分享请求异常: {exc}"
+            logger.warning("%s", self.last_error)
+            return False
+
+    def get_download_info(self, target: Any) -> Dict[str, Any]:
+        """复用当前百度账号 Cookie 通过 filemetas?dlink=1 获取单个文件的元数据与下载直链（不回显 Cookie）。"""
+        self.last_error = ""
+        raw_t = str(target or "").strip()
+        if not raw_t:
+            self.last_error = "请提供百度网盘文件路径或数字 fs_id"
+            return {"success": False, "message": self.last_error}
+
+        params: Dict[str, Any] = {
+            "dlink": 1,
+            "web": 1,
+            "channel": "chunlei",
+            "clienttype": 0,
+            "app_id": 250528,
+        }
+        if raw_t.startswith("/"):
+            norm_path = "/" + raw_t.strip("/")
+            params["target"] = json.dumps([norm_path], ensure_ascii=False)
+        else:
+            try:
+                params["fsids"] = json.dumps([int(raw_t)])
+                params["target"] = "[]"
+            except (TypeError, ValueError):
+                norm_path = "/" + raw_t.strip("/")
+                params["target"] = json.dumps([norm_path], ensure_ascii=False)
+
+        try:
+            res = self._request("GET", "https://pan.baidu.com/api/filemetas", params=params)
+        except Exception as exc:
+            self.last_error = f"查询百度文件下载信息异常: {exc}"
+            return {"success": False, "message": self.last_error}
+
+        if not isinstance(res, dict) or res.get("errno") != 0:
+            errno = (res or {}).get("errno") if isinstance(res, dict) else None
+            self.last_error = f"获取百度下载直链失败: {get_baidu_errno_message(errno)} (errno={errno})"
+            return {"success": False, "message": self.last_error, "upstream_code": errno}
+
+        info_list = list(res.get("info") or res.get("list") or [])
+        if not info_list:
+            self.last_error = f"百度网盘未找到目标文件: {raw_t}"
+            return {"success": False, "message": self.last_error}
+
+        meta = info_list[0]
+        if int(meta.get("isdir") or 0) == 1:
+            self.last_error = f"目标是目录而非单个文件，无法直接下载: {meta.get('path') or raw_t}"
+            return {"success": False, "message": self.last_error}
+
+        dlink = str(meta.get("dlink") or "").strip()
+        if not dlink:
+            self.last_error = f"百度接口未返回有效 dlink（可能文件异常或无下载权限）: {meta.get('path') or raw_t}"
+            return {"success": False, "message": self.last_error}
+
+        raw_meta_path = str(meta.get("path") or "").strip()
+        real_path = raw_meta_path if raw_meta_path.startswith("/") else (raw_t if raw_t.startswith("/") else "")
+        if not real_path:
+            self.last_error = f"百度 filemetas 未返回有效完整路径，无法安全定位文件目录: {raw_t}"
+            return {"success": False, "message": self.last_error}
+        fname = str(meta.get("filename") or meta.get("server_filename") or os.path.basename(real_path)).strip()
+        parent_dir = os.path.dirname(real_path) or "/"
+        size_bytes = int(meta.get("size") or 0)
+        return {
+            "success": True,
+            "message": "ok",
+            "file_id": str(meta.get("fs_id") or ""),
+            "name": fname,
+            "path": real_path,
+            "parent_dir": parent_dir,
+            "size_bytes": size_bytes,
+            "download_url": dlink,
+            "recommended_headers": {"User-Agent": "pan.baidu.com"},
+            "requires_account_cookie": True,
+            "note": "百度 dlink 直链下载需携带当前账号 Cookie 且设置 User-Agent: pan.baidu.com（勿附带 Referer）；服务端 repack 接口会自动复用该账号凭证。",
+        }
+
+    def download_file(
+        self,
+        target: Any,
+        local_path: str,
+        *,
+        max_size_bytes: Optional[int] = None,
+        timeout: int = 180,
+        prefetched_info: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """复用当前百度账号 Cookie 流式下载单个文件到本地路径（必须使用 User-Agent: pan.baidu.com 且不带 Referer）。"""
+        self.last_error = ""
+        info = (
+            prefetched_info
+            if isinstance(prefetched_info, dict) and prefetched_info.get("success") and prefetched_info.get("download_url")
+            else self.get_download_info(target)
+        )
+        if not info.get("success"):
+            return info
+
+        def _cleanup_partial() -> None:
+            try:
+                if local_path and os.path.isfile(local_path):
+                    os.remove(local_path)
+            except OSError:
+                pass
+
+        expected_size = int(info.get("size_bytes") or 0)
+        if max_size_bytes and expected_size > int(max_size_bytes):
+            limit_mb = int(max_size_bytes) / (1024 * 1024)
+            actual_mb = expected_size / (1024 * 1024)
+            self.last_error = f"文件体积 {actual_mb:.1f} MB 超过服务端单文件上限 ({limit_mb:.0f} MB)"
+            return {"success": False, "message": self.last_error, "size_bytes": expected_size}
+
+        dlink = str(info["download_url"])
+        t0 = time.time()
+        downloaded = 0
+        try:
+            parent_local = os.path.dirname(os.path.abspath(local_path))
+            if parent_local:
+                os.makedirs(parent_local, exist_ok=True)
+            with requests.get(
+                dlink,
+                cookies=self.session.cookies,
+                headers={"User-Agent": "pan.baidu.com"},
+                stream=True,
+                timeout=(10, max(30, int(timeout or 180))),
+                allow_redirects=True,
+            ) as resp:
+                if resp.status_code not in (200, 206):
+                    self.last_error = f"百度网盘下载失败: HTTP {resp.status_code}"
+                    return {
+                        "success": False,
+                        "message": self.last_error,
+                        "http_status": resp.status_code,
+                    }
+                with open(local_path, "wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=256 * 1024):
+                        if not chunk:
+                            continue
+                        downloaded += len(chunk)
+                        if max_size_bytes and downloaded > int(max_size_bytes):
+                            self.last_error = f"下载体积超过上限 ({int(max_size_bytes) // (1024 * 1024)} MB)，已中止"
+                            fh.close()
+                            _cleanup_partial()
+                            return {"success": False, "message": self.last_error}
+                        fh.write(chunk)
+        except Exception as exc:
+            _cleanup_partial()
+            self.last_error = f"百度网盘流式下载异常: {exc}"
+            return {"success": False, "message": self.last_error}
+
+        if downloaded <= 0:
+            _cleanup_partial()
+            self.last_error = "百度网盘下载返回空内容"
+            return {"success": False, "message": self.last_error}
+        if expected_size > 0 and downloaded != expected_size:
+            _cleanup_partial()
+            self.last_error = f"百度网盘下载不完整: 预期 {expected_size} 字节，实际 {downloaded} 字节"
+            return {"success": False, "message": self.last_error}
+
+        elapsed = max(time.time() - t0, 0.001)
+        speed_mbps = round(downloaded / (1024 * 1024) / elapsed, 2)
+        return {
+            "success": True,
+            "message": "ok",
+            "file_id": info["file_id"],
+            "name": info["name"],
+            "path": info["path"],
+            "parent_dir": info["parent_dir"],
+            "size_bytes": downloaded,
+            "local_path": local_path,
+            "duration_sec": round(elapsed, 2),
+            "speed_mbps": speed_mbps,
+        }
+
+    def soft_delete_or_quarantine(
+        self,
+        file_path_list: List[str],
+        *,
+        quarantine_dir: str = "/__AY_待清理隔离区",
+        allow_delete: bool = True,
+    ) -> Dict[str, Any]:
+        """优先尝试删除百度文件；若触发删除风控 (errno=132) 或禁用物理删除，则自动 move 移入隔离目录，令原分享链接实时移除该文件。"""
+        clean_paths = ["/" + str(p).strip().strip("/") for p in (file_path_list or []) if str(p or "").strip()]
+        if not clean_paths:
+            return {"success": True, "mode": "skipped", "message": "无需清理"}
+
+        risk_info: Optional[Dict[str, Any]] = None
+        if allow_delete:
+            if self.del_file(clean_paths):
+                return {
+                    "success": True,
+                    "mode": "deleted",
+                    "deleted_paths": clean_paths,
+                    "message": "原文件已从百度网盘删除",
+                }
+            risk_info = self.last_risk_control
+            if self.last_errno != 132:
+                return {
+                    "success": False,
+                    "mode": "failed",
+                    "risk_control": risk_info,
+                    "message": self.last_error or "百度网盘删除原文件失败",
+                }
+
+        # 触发 errno=132 或显式要求软删 -> 通过 opera=move 移入隔离目录
+        month_tag = time.strftime("%Y-%m")
+        base_q = "/" + str(quarantine_dir or "/__AY_待清理隔离区").strip().strip("/")
+        target_q = f"{base_q}/{month_tag}"
+        mv_res = self.move_file(clean_paths, target_q)
+        if mv_res.get("success"):
+            return {
+                "success": True,
+                "mode": "quarantined",
+                "quarantine_dir": target_q,
+                "moved_paths": mv_res.get("moved_paths") or [],
+                "risk_control": risk_info,
+                "message": (
+                    f"百度删除触发安全风控(errno=132)，已自动通过 move 将原文件移入隔离目录 {target_q}，"
+                    "对外分享目录已实时移除原文件（后续可在手机百度 App 批量清空隔离目录）。"
+                    if risk_info
+                    else f"已通过 move 将原文件移入隔离目录 {target_q}"
+                ),
+            }
+        return {
+            "success": False,
+            "mode": "failed",
+            "quarantine_dir": target_q,
+            "risk_control": risk_info,
+            "message": f"删除触发风控且自动移入隔离目录失败: {mv_res.get('message') or self.last_error}",
+        }
 
     def upload_file(
         self,
@@ -1077,6 +1797,7 @@ class BaiduPanClient(BasePanClient):
                         updated = datetime.fromtimestamp(int(mtime)).strftime("%Y-%m-%d %H:%M")
                     except Exception:
                         updated = ""
+                is_flag, audit_st, audit_msg = self._extract_item_flag(raw)
                 items.append({
                     "id": str(raw.get("fs_id") or ""),
                     "path": str(raw.get("path") or ""),
@@ -1084,6 +1805,12 @@ class BaiduPanClient(BasePanClient):
                     "is_dir": bool(raw.get("isdir")),
                     "size_bytes": int(raw.get("size") or 0),
                     "updated_at": updated,
+                    "black_tag": int(raw.get("black_tag") or 0),
+                    "unlist": int(raw.get("unlist") or 0),
+                    "shareable": not is_flag,
+                    "flagged": is_flag,
+                    "audit_status": audit_st,
+                    "audit_message": audit_msg,
                 })
             items.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"].lower()))
             return {"success": True, "dir": norm_dir, "items": items, "message": "ok"}

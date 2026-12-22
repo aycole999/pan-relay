@@ -580,7 +580,8 @@ def del_share(share_data):
 
         client_err = getattr(client, "last_error", "") or getattr(client, "last_auth_error", "")
         err_msg = client_err or f"{netdisk_type or '目标网盘'} 物理删除返回失败，请检查网盘风控或凭证状态"
-        _DEL_SHARE_LOCAL.last_detail = {
+        risk_control = getattr(client, "last_risk_control", None)
+        detail_payload = {
             "status": "failed",
             "deleted": False,
             "skipped": False,
@@ -589,6 +590,9 @@ def del_share(share_data):
             "file_id": file_id,
             "error": err_msg,
         }
+        if isinstance(risk_control, dict) and risk_control:
+            detail_payload["risk_control"] = risk_control
+        _DEL_SHARE_LOCAL.last_detail = detail_payload
         return False
 
     except Exception as e:

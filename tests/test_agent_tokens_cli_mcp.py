@@ -396,6 +396,8 @@ class TestCliAndMcpServer(unittest.TestCase):
             "pan_transfer_share_items",
             "pan_netdisk_file_op",
             "pan_create_netdisk_share",
+            "pan_get_download_link",
+            "pan_repack_netdisk_file",
             "pan_delete_resource",
             "pan_delete_netdisk_file",
             "pan_get_ad_filter_config",

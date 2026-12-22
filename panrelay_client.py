@@ -641,12 +641,14 @@ class PanRelayClient:
         remark: str = "",
         apply_as_ad_source: bool = False,
         enable_injection: bool = False,
+        abort_if_flagged: bool = False,
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {
             "file_ids": list(file_ids),
             "save_as_resource": bool(save_as_resource),
             "apply_as_ad_source": bool(apply_as_ad_source),
             "enable_injection": bool(enable_injection),
+            "abort_if_flagged": bool(abort_if_flagged),
         }
         if cloud_name:
             body["cloud_name"] = cloud_name
@@ -659,3 +661,62 @@ class PanRelayClient:
         if remark:
             body["remark"] = remark
         return self._request("POST", "/api/v1/netdisk/share", json_body=body, timeout=120)
+
+    def get_netdisk_download_link(
+        self,
+        target: str,
+        *,
+        cloud_name: str = "",
+        account_id: Optional[int] = None,
+        prefer_http: bool = True,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "target": str(target).strip(),
+            "prefer_http": bool(prefer_http),
+        }
+        if cloud_name:
+            body["cloud_name"] = cloud_name
+        if account_id is not None:
+            body["account_id"] = int(account_id)
+        return self._request("POST", "/api/v1/netdisk/download-link", json_body=body, timeout=60)
+
+    def repack_netdisk_file(
+        self,
+        target: str,
+        *,
+        cloud_name: str = "",
+        account_id: Optional[int] = None,
+        archive_format: str = "dzip",
+        password: str = "888",
+        output_name: str = "",
+        inner_name: str = "",
+        dest_dir: str = "",
+        delete_source: bool = True,
+        quarantine_on_delete_risk: bool = True,
+        quarantine_dir: str = "/__AY_待清理隔离区",
+        dzip_container: str = "7z",
+        max_size_mb: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "target": str(target).strip(),
+            "archive_format": str(archive_format or "dzip").strip(),
+            "password": str(password) if password is not None else "",
+            "delete_source": bool(delete_source),
+            "quarantine_on_delete_risk": bool(quarantine_on_delete_risk),
+            "dzip_container": str(dzip_container or "7z").strip(),
+        }
+        if cloud_name:
+            body["cloud_name"] = cloud_name
+        if account_id is not None:
+            body["account_id"] = int(account_id)
+        if output_name:
+            body["output_name"] = output_name
+        if inner_name:
+            body["inner_name"] = inner_name
+        if dest_dir:
+            body["dest_dir"] = dest_dir
+        if quarantine_dir:
+            body["quarantine_dir"] = quarantine_dir
+        if max_size_mb is not None:
+            body["max_size_mb"] = int(max_size_mb)
+        return self._request("POST", "/api/v1/netdisk/repack", json_body=body, timeout=300)
